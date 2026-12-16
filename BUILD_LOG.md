@@ -6,7 +6,7 @@
 
 
 
-\*\*Hours worked:\*\* Update with actual hours.
+\*\*Hours worked:\*\* 2.
 
 
 
