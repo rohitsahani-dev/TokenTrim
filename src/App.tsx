@@ -3,7 +3,6 @@ import { useState } from 'react'
 import {
   Activity,
   ArrowDownRight,
-  ArrowUpRight,
   Bell,
   ChevronDown,
   CircleHelp,
@@ -16,8 +15,16 @@ import {
   Sparkles,
   Wallet,
   Zap,
-  X,
 } from 'lucide-react'
+import {
+  createWorkloadRecord,
+  deleteWorkloadRecord,
+  updateWorkloadRecord,
+} from './lib/workloadValidation'
+import { loadWorkloads, saveWorkloads } from './lib/workloadStorage'
+import { WorkloadModal } from './components/WorkloadModal'
+import { WorkloadsTable } from './components/WorkloadsTable'
+import type { Workload, WorkloadInput } from './types/workload'
 import {
   Area,
   AreaChart,
@@ -37,63 +44,73 @@ const chartData = [
   { month: 'Dec', current: 1240, optimized: 810 },
 ]
 
-const initialWorkloads = [
-  {
-    name: 'Customer support chatbot',
-    provider: 'OpenAI',
-    model: 'GPT-4.1',
-    requests: '120,000',
-    cost: '$840.00',
-    color: '#9b8cff',
-  },
-  {
-    name: 'Document summarization',
-    provider: 'Anthropic',
-    model: 'Claude Sonnet',
-    requests: '45,000',
-    cost: '$285.00',
-    color: '#e5a46b',
-  },
-  {
-    name: 'Product classification',
-    provider: 'Google',
-    model: 'Gemini Flash',
-    requests: '80,000',
-    cost: '$96.00',
-    color: '#65c9a6',
-  },
-]
-
 const navigation = [
   { label: 'Overview', icon: LayoutDashboard },
   { label: 'Workloads', icon: Activity },
   { label: 'Optimization', icon: Gauge },
 ]
 
+const numberFormatter = new Intl.NumberFormat('en-US')
+
 function App() {
   const [activePage, setActivePage] = useState('Overview')
-  const [showAddModal, setShowAddModal] = useState(false)
-  const [workloads, setWorkloads] = useState(initialWorkloads)
-  const [newWorkload, setNewWorkload] = useState('')
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editingWorkload, setEditingWorkload] = useState<Workload | null>(null)
+  const [workloads, setWorkloads] = useState<Workload[]>(() => loadWorkloads())
+  const [storageWarning, setStorageWarning] = useState<string | null>(null)
 
-  const addWorkload = () => {
-    if (!newWorkload.trim()) return
+  const openCreateModal = () => {
+    setEditingWorkload(null)
+    setModalOpen(true)
+  }
 
-    setWorkloads([
-      ...workloads,
-      {
-        name: newWorkload.trim(),
-        provider: 'Not configured',
-        model: 'Select a model',
-        requests: '—',
-        cost: '—',
-        color: '#9b8cff',
-      },
-    ])
-    setNewWorkload('')
-    setShowAddModal(false)
+  const openEditModal = (workload: Workload) => {
+    setEditingWorkload(workload)
+    setModalOpen(true)
+  }
+
+  const closeModal = () => {
+    setModalOpen(false)
+    setEditingWorkload(null)
+  }
+
+  const persistWorkloads = (nextWorkloads: Workload[]) => {
+    const saved = saveWorkloads(nextWorkloads)
+    setStorageWarning(
+      saved
+        ? null
+        : 'Unable to save workloads to browser storage. Changes apply to this session only.',
+    )
+  }
+
+  const handleSaveWorkload = (input: WorkloadInput, existingId?: string) => {
+    if (existingId) {
+      const result = updateWorkloadRecord(workloads, existingId, input)
+      if (!result.ok) return
+      setWorkloads(result.workloads)
+      persistWorkloads(result.workloads)
+      closeModal()
+      return
+    }
+
+    const result = createWorkloadRecord(workloads, input)
+    if (!result.ok) return
+    setWorkloads(result.workloads)
+    persistWorkloads(result.workloads)
+    closeModal()
     setActivePage('Workloads')
   }
+
+  const handleDeleteWorkload = (id: string) => {
+    const nextWorkloads = deleteWorkloadRecord(workloads, id)
+    setWorkloads(nextWorkloads)
+    persistWorkloads(nextWorkloads)
+  }
+
+  const totalMonthlyRequests = workloads.reduce(
+    (sum, item) => sum + item.monthlyRequests,
+    0,
+  )
 
   return (
     <div className="min-h-screen bg-[#090a0f] text-white">
@@ -120,7 +137,9 @@ function App() {
             {navigation.map(({ label, icon: Icon }) => (
               <button
                 key={label}
+                type="button"
                 onClick={() => setActivePage(label)}
+                aria-current={activePage === label ? 'page' : undefined}
                 className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm transition ${
                   activePage === label
                     ? 'bg-violet-500/10 font-medium text-violet-300'
@@ -205,60 +224,135 @@ function App() {
           </header>
 
           <div className="mx-auto max-w-[1450px] space-y-7 p-5 sm:p-8">
-            {/* Page introduction */}
-            <section className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-              <div>
-                <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-violet-500/20 bg-violet-500/[0.07] px-3 py-1.5 text-[10px] font-medium text-violet-300">
-                  <Sparkles size={12} />
-                  INTELLIGENT MODEL COST ANALYSIS
-                </div>
-                <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
-                  Your AI spending, <span className="text-gray-500">under control.</span>
-                </h1>
-                <p className="mt-2 max-w-xl text-sm leading-6 text-gray-500">
-                  Understand your LLM usage, discover cheaper alternatives, and
-                  optimize your AI infrastructure.
-                </p>
-              </div>
-
-              <button
-                onClick={() => setShowAddModal(true)}
-                className="flex items-center justify-center gap-2 rounded-xl bg-violet-500 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-500/20 transition hover:bg-violet-400"
+            {storageWarning && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
               >
-                <Plus size={17} />
-                Add workload
-              </button>
-            </section>
+                {storageWarning}
+              </div>
+            )}
 
-            {/* Demo notice */}
-            <div className="flex items-start gap-3 rounded-xl border border-amber-500/15 bg-amber-500/[0.04] px-4 py-3">
-              <ShieldCheck size={17} className="mt-0.5 shrink-0 text-amber-400" />
-              <p className="text-xs leading-5 text-gray-400">
-                <span className="font-semibold text-amber-300">Preview data:</span>{' '}
-                These figures are illustrative UI data, not live provider prices
-                or calculated savings. The verified pricing and optimization
-                engine will replace them.
-              </p>
-            </div>
+            {activePage === 'Workloads' ? (
+              <>
+                <section className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+                  <div>
+                    <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-violet-500/20 bg-violet-500/[0.07] px-3 py-1.5 text-[10px] font-medium text-violet-300">
+                      <Activity size={12} />
+                      WORKLOAD MANAGEMENT
+                    </div>
+                    <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+                      Manage your AI workloads.
+                    </h1>
+                    <p className="mt-2 max-w-2xl text-sm leading-6 text-gray-500">
+                      Define each workload&apos;s provider, model, token footprint, quality tier,
+                      and caching or batching eligibility. Data is saved locally in your browser.
+                    </p>
+                  </div>
 
-            {/* Metric cards */}
-            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-              <MetricCard
-                title="Current monthly spend"
-                value="$1,221.00"
-                detail="Illustrative workload data"
-                icon={Wallet}
-                iconColor="text-violet-300"
-                iconBg="bg-violet-500/10"
-              />
-              <MetricCard
-                title="Potential monthly savings"
-                value="—"
-                detail="Awaiting cost analysis"
-                icon={ArrowDownRight}
-                iconColor="text-emerald-400"
-                iconBg="bg-emerald-500/10"
-              />
+                  <button
+                    type="button"
+                    onClick={openCreateModal}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-violet-500 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-500/20 transition hover:bg-violet-400"
+                  >
+                    <Plus size={17} />
+                    Add workload
+                  </button>
+                </section>
+
+                <section className="grid gap-4 sm:grid-cols-3">
+                  <MetricCard
+                    title="Configured workloads"
+                    value={String(workloads.length).padStart(2, '0')}
+                    detail="Persisted in browser storage"
+                    icon={Cpu}
+                    iconColor="text-blue-400"
+                    iconBg="bg-blue-500/10"
+                  />
+                  <MetricCard
+                    title="Total monthly requests"
+                    value={numberFormatter.format(totalMonthlyRequests)}
+                    detail="Across configured workloads"
+                    icon={Activity}
+                    iconColor="text-violet-300"
+                    iconBg="bg-violet-500/10"
+                  />
+                  <MetricCard
+                    title="Estimated monthly spend"
+                    value="—"
+                    detail="Awaiting pricing engine"
+                    icon={Wallet}
+                    iconColor="text-emerald-400"
+                    iconBg="bg-emerald-500/10"
+                  />
+                </section>
+
+                <WorkloadsTable
+                  workloads={workloads}
+                  onAddClick={openCreateModal}
+                  onEditClick={openEditModal}
+                  onDeleteConfirm={handleDeleteWorkload}
+                  title="Workload inventory"
+                  subtitle="Edit parameters or remove workloads at any time"
+                />
+              </>
+            ) : (
+              <>
+                {/* Page introduction */}
+                <section className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+                  <div>
+                    <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-violet-500/20 bg-violet-500/[0.07] px-3 py-1.5 text-[10px] font-medium text-violet-300">
+                      <Sparkles size={12} />
+                      INTELLIGENT MODEL COST ANALYSIS
+                    </div>
+                    <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+                      Your AI spending, <span className="text-gray-500">under control.</span>
+                    </h1>
+                    <p className="mt-2 max-w-xl text-sm leading-6 text-gray-500">
+                      Understand your LLM usage, discover cheaper alternatives, and
+                      optimize your AI infrastructure.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={openCreateModal}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-violet-500 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-500/20 transition hover:bg-violet-400"
+                  >
+                    <Plus size={17} />
+                    Add workload
+                  </button>
+                </section>
+
+                {/* Demo notice */}
+                <div className="flex items-start gap-3 rounded-xl border border-amber-500/15 bg-amber-500/[0.04] px-4 py-3">
+                  <ShieldCheck size={17} className="mt-0.5 shrink-0 text-amber-400" />
+                  <p className="text-xs leading-5 text-gray-400">
+                    <span className="font-semibold text-amber-300">Preview data:</span>{' '}
+                    Chart figures are illustrative UI data, not live provider prices
+                    or calculated savings. The verified pricing and optimization
+                    engine will replace them.
+                  </p>
+                </div>
+
+                {/* Metric cards */}
+                <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  <MetricCard
+                    title="Current monthly spend"
+                    value="—"
+                    detail="Awaiting pricing engine"
+                    icon={Wallet}
+                    iconColor="text-violet-300"
+                    iconBg="bg-violet-500/10"
+                  />
+                  <MetricCard
+                    title="Potential monthly savings"
+                    value="—"
+                    detail="Awaiting cost analysis"
+                    icon={ArrowDownRight}
+                    iconColor="text-emerald-400"
+                    iconBg="bg-emerald-500/10"
+                  />
               <MetricCard
                 title="Active workloads"
                 value={String(workloads.length).padStart(2, '0')}
@@ -397,66 +491,14 @@ function App() {
             </section>
 
             {/* Workloads table */}
-            <section className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#101119]">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] px-5 py-5 sm:px-6">
-                <div>
-                  <h3 className="font-semibold">Your workloads</h3>
-                  <p className="mt-1 text-xs text-gray-500">
-                    AI applications and their current model configuration
-                  </p>
-                </div>
-                <button
-                  onClick={() => setShowAddModal(true)}
-                  className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-xs text-gray-300 transition hover:bg-white/[0.05]"
-                >
-                  <Plus size={14} />
-                  Add new
-                </button>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[700px] text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-white/[0.06] text-[10px] uppercase tracking-wider text-gray-600">
-                      <th className="px-6 py-4 font-medium">Workload</th>
-                      <th className="px-4 py-4 font-medium">Provider</th>
-                      <th className="px-4 py-4 font-medium">Model</th>
-                      <th className="px-4 py-4 font-medium">Monthly requests</th>
-                      <th className="px-6 py-4 text-right font-medium">Monthly cost</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {workloads.map((workload, index) => (
-                      <tr
-                        key={`${workload.name}-${index}`}
-                        className="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]"
-                      >
-                        <td className="px-6 py-5">
-                          <div className="flex items-center gap-3">
-                            <span
-                              className="h-2 w-2 rounded-full"
-                              style={{ backgroundColor: workload.color }}
-                            />
-                            <span className="font-medium text-gray-200">
-                              {workload.name}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="px-4 py-5 text-gray-400">{workload.provider}</td>
-                        <td className="px-4 py-5 text-gray-400">{workload.model}</td>
-                        <td className="px-4 py-5 text-gray-400">{workload.requests}</td>
-                        <td className="px-6 py-5 text-right font-medium text-gray-200">
-                          {workload.cost}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="border-t border-white/[0.06] px-6 py-4 text-[11px] text-gray-600">
-                {workloads.length} workload entries · Sample data until configured
-              </div>
-            </section>
+            <WorkloadsTable
+              workloads={workloads}
+              onAddClick={openCreateModal}
+              onEditClick={openEditModal}
+              onDeleteConfirm={handleDeleteWorkload}
+            />
+              </>
+            )}
 
             {/* Footer */}
             <footer className="flex flex-col justify-between gap-2 border-t border-white/[0.06] pt-5 text-[11px] text-gray-600 sm:flex-row">
@@ -467,48 +509,14 @@ function App() {
         </main>
       </div>
 
-      {/* Add workload modal */}
-      {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#14151f] p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold">Add a workload</h3>
-              <button
-                onClick={() => setShowAddModal(false)}
-                aria-label="Close"
-                className="rounded-lg p-2 text-gray-400 hover:bg-white/5 hover:text-white"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p className="mt-2 text-sm text-gray-500">
-              Give your AI workload a name. You'll configure its model and usage next.
-            </p>
-            <input
-              autoFocus
-              value={newWorkload}
-              onChange={(event) => setNewWorkload(event.target.value)}
-              onKeyDown={(event) => event.key === 'Enter' && addWorkload()}
-              placeholder="e.g. AI customer support"
-              className="mt-5 w-full rounded-xl border border-white/10 bg-[#0b0c12] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-violet-500"
-            />
-            <div className="mt-5 flex justify-end gap-3">
-              <button
-                onClick={() => setShowAddModal(false)}
-                className="rounded-xl border border-white/10 px-4 py-2.5 text-sm text-gray-400 hover:bg-white/5"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={addWorkload}
-                disabled={!newWorkload.trim()}
-                className="rounded-xl bg-violet-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                Add workload
-              </button>
-            </div>
-          </div>
-        </div>
+      {modalOpen && (
+        <WorkloadModal
+          key={editingWorkload?.id ?? 'create'}
+          isOpen={modalOpen}
+          workloadToEdit={editingWorkload}
+          onClose={closeModal}
+          onSubmit={handleSaveWorkload}
+        />
       )}
     </div>
   )
