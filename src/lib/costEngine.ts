@@ -93,12 +93,13 @@ function cleanZero(value: number): number {
 function resolveCatalogEntryForWorkload(
   workload: Workload,
   catalogIdOverride?: string,
+  catalog: readonly ModelCatalogEntry[] = MODEL_CATALOG,
 ): {
   entry: ModelCatalogEntry | null
   resolutionStatus: WorkloadCostAssessment['resolutionStatus']
 } {
   if (catalogIdOverride) {
-    const foundByOverride = MODEL_CATALOG.find((item) => item.catalogId === catalogIdOverride)
+    const foundByOverride = catalog.find((item) => item.catalogId === catalogIdOverride)
     if (foundByOverride) {
       return { entry: foundByOverride, resolutionStatus: 'resolved_exact_id' }
     }
@@ -107,7 +108,7 @@ function resolveCatalogEntryForWorkload(
 
   const normalized = workload.currentModel.trim()
   const lower = normalized.toLowerCase()
-  const providerMatches = MODEL_CATALOG.filter((item) => item.provider === workload.provider)
+  const providerMatches = catalog.filter((item) => item.provider === workload.provider)
 
   const exactId = providerMatches.find((item) => item.apiModelId === normalized)
   if (exactId) {
@@ -269,11 +270,34 @@ function resolveEffectiveUnitRates(
   }
 }
 
+function resolveMinCachePrefixTokens(
+  entry: ModelCatalogEntry,
+  assumptions?: CacheReuseAssumptions,
+): number | null {
+  const implicitMin =
+    entry.cachingPolicy.implicitCaching.supported !== false
+      ? (entry.cachingPolicy.implicitCaching.minimumTokens ?? null)
+      : null
+  const explicitMin =
+    entry.cachingPolicy.explicitCaching.supported !== false
+      ? (entry.cachingPolicy.explicitCaching.minimumTokens ?? null)
+      : null
+
+  if (implicitMin !== null && explicitMin !== null) {
+    return assumptions?.ttlTier !== undefined ||
+      assumptions?.activeStorageHoursPerMonth !== undefined
+      ? explicitMin
+      : implicitMin
+  }
+  return implicitMin ?? explicitMin
+}
+
 function resolveCacheWriteTtlPrice(
   schedule: PricingSchedule,
   ttlTier: CacheTtlTier | undefined,
   regionalMultiplier: number,
   effectiveInputRate: number,
+  priorityOrFastMode = false,
 ): {
   status: 'priced' | 'missing_ttl_tier' | 'incomplete_pricing'
   usdPerMillionTokens: number | null
@@ -286,6 +310,18 @@ function resolveCacheWriteTtlPrice(
   }
 
   if (cw.behavior === 'explicit_tier_rate') {
+    if (priorityOrFastMode) {
+      return {
+        status: 'incomplete_pricing',
+        usdPerMillionTokens: null,
+        unknownDetail: {
+          code: 'UNDOCUMENTED_PROVIDER_PRICE',
+          category: 'incomplete_or_unverified_pricing',
+          message:
+            'Fast/Priority mode does not separately document explicit TTL cache-write rates; cannot fall back to standard TTL write rates or invent Fast-mode multipliers.',
+        },
+      }
+    }
     if (cw.ttlTiers.length === 0) {
       return {
         status: 'incomplete_pricing',
@@ -422,15 +458,27 @@ function computeCacheHitFraction(
 function computeBreakEvenAnalysis(params: {
   entry: ModelCatalogEntry
   schedule: PricingSchedule
+  cachedReadField: PricingSchedule['cachedInputRead']
   eligiblePrefixTokensPerReq: number
   effectiveInputRate: number
   regionalMultiplier: number
+  priorityOrFastMode?: boolean
   assumptions?: CacheReuseAssumptions
 }): CacheBreakEvenResult {
-  const { entry, schedule, eligiblePrefixTokensPerReq, effectiveInputRate, regionalMultiplier, assumptions } =
-    params
-  const minPrefix = entry.cachingPolicy.implicitCaching.minimumTokens ?? null
-  const meetsMin = eligiblePrefixTokensPerReq > 0
+  const {
+    entry,
+    schedule,
+    cachedReadField,
+    eligiblePrefixTokensPerReq,
+    effectiveInputRate,
+    regionalMultiplier,
+    priorityOrFastMode = false,
+    assumptions,
+  } = params
+  const minPrefix = resolveMinCachePrefixTokens(entry, assumptions)
+  const meetsMin =
+    eligiblePrefixTokensPerReq > 0 &&
+    (minPrefix === null || eligiblePrefixTokensPerReq >= minPrefix)
 
   let storageStatus: CacheStorageCostStatus
   if (schedule.cacheStorage.status === 'priced') {
@@ -443,10 +491,10 @@ function computeBreakEvenAnalysis(params: {
     storageStatus = schedule.cacheStorage.status
   }
 
-  if (schedule.cachedInputRead.status !== 'priced') {
+  if (cachedReadField.status !== 'priced' && cachedReadField.status !== 'zero_price') {
     return {
       computable: false,
-      reasonIfNotComputable: `Cached input read rate is ${schedule.cachedInputRead.status}.`,
+      reasonIfNotComputable: `Cached input read rate is ${cachedReadField.status}.`,
       storageStatus,
       minPrefixTokensRequired: minPrefix,
       meetsMinPrefixThreshold: meetsMin,
@@ -457,7 +505,10 @@ function computeBreakEvenAnalysis(params: {
     }
   }
 
-  const readRate = schedule.cachedInputRead.usdPerMillionTokens * regionalMultiplier
+  const readRate =
+    cachedReadField.status === 'priced'
+      ? cachedReadField.usdPerMillionTokens * regionalMultiplier
+      : 0
   const perMillionReadSavings = effectiveInputRate - readRate
   if (perMillionReadSavings <= 0) {
     return {
@@ -478,6 +529,7 @@ function computeBreakEvenAnalysis(params: {
     assumptions?.ttlTier,
     regionalMultiplier,
     effectiveInputRate,
+    priorityOrFastMode,
   )
   if (writeInfo.status !== 'priced' || writeInfo.usdPerMillionTokens === null) {
     return {
@@ -496,11 +548,14 @@ function computeBreakEvenAnalysis(params: {
   const writeOverhead = Math.max(0, writeInfo.usdPerMillionTokens - effectiveInputRate)
   let storageOverheadPer1M = 0
   if (schedule.cacheStorage.status === 'priced') {
-    if (assumptions?.activeStorageHoursPerMonth === undefined) {
+    if (
+      assumptions?.activeStorageHoursPerMonth === undefined ||
+      assumptions?.distinctCachedPrefixesCount === undefined
+    ) {
       return {
         computable: false,
         reasonIfNotComputable:
-          'Hourly cache storage is priced; supply activeStorageHoursPerMonth to compute storage-inclusive break-even.',
+          'Hourly cache storage is priced; supply distinctCachedPrefixesCount and activeStorageHoursPerMonth to compute storage-inclusive break-even.',
         storageStatus,
         minPrefixTokensRequired: minPrefix,
         meetsMinPrefixThreshold: meetsMin,
@@ -510,10 +565,18 @@ function computeBreakEvenAnalysis(params: {
         breakEvenTotalReusesInclWrite: null,
       }
     }
-    storageOverheadPer1M =
+    const distinctPrefixes = assumptions.distinctCachedPrefixesCount
+    const writesPerPrefix =
+      assumptions.mode === 'distinct_prefixes_and_writes'
+        ? assumptions.writesPerPrefixPerMonth
+        : 1
+    const totalWritesPerMonth = distinctPrefixes * writesPerPrefix
+    const totalMonthlyStoragePer1M =
+      distinctPrefixes *
       schedule.cacheStorage.usdPerMillionTokensPerHour *
       regionalMultiplier *
       assumptions.activeStorageHoursPerMonth
+    storageOverheadPer1M = totalMonthlyStoragePer1M / totalWritesPerMonth
   }
 
   const totalOverhead = writeOverhead + storageOverheadPer1M
@@ -553,6 +616,7 @@ function evaluateCachingStage(params: {
   workload: Workload
   entry: ModelCatalogEntry
   schedule: PricingSchedule
+  cachedReadField: PricingSchedule['cachedInputRead']
   effectiveInputRate: number
   effectiveOutputRate: number
   regionalMultiplier: number
@@ -563,6 +627,7 @@ function evaluateCachingStage(params: {
     workload,
     entry,
     schedule,
+    cachedReadField,
     effectiveInputRate,
     effectiveOutputRate,
     regionalMultiplier,
@@ -652,7 +717,7 @@ function evaluateCachingStage(params: {
 
   // User supplied explicit cache reuse assumptions — check provider capability & pricing
   if (
-    schedule.cachedInputRead.status === 'not_supported' ||
+    cachedReadField.status === 'not_supported' ||
     (entry.cachingPolicy.implicitCaching.supported === false &&
       entry.cachingPolicy.explicitCaching.supported === false)
   ) {
@@ -667,7 +732,7 @@ function evaluateCachingStage(params: {
     )
   }
 
-  const minPrefix = entry.cachingPolicy.implicitCaching.minimumTokens ?? 0
+  const minPrefix = resolveMinCachePrefixTokens(entry, assumptions) ?? 0
   const rawPrefixTokensPerReq = tIn * (workload.cacheablePrefixShare / 100)
   if (rawPrefixTokensPerReq < minPrefix) {
     return makeNotApplied(
@@ -678,14 +743,14 @@ function evaluateCachingStage(params: {
   }
 
   // Check read pricing completeness when user actually requested caching
-  if (schedule.cachedInputRead.status !== 'priced' && schedule.cachedInputRead.status !== 'zero_price') {
+  if (cachedReadField.status !== 'priced' && cachedReadField.status !== 'zero_price') {
     const detail: UnknownDetail = {
       code:
-        schedule.cachedInputRead.status === 'not_verified'
+        cachedReadField.status === 'not_verified'
           ? 'UNVERIFIED_PROVIDER_PRICE'
           : 'UNDOCUMENTED_PROVIDER_PRICE',
       category: 'incomplete_or_unverified_pricing',
-      message: schedule.cachedInputRead.reason,
+      message: cachedReadField.reason,
     }
     return {
       breakdown: {
@@ -736,29 +801,6 @@ function evaluateCachingStage(params: {
     }
   }
 
-  const writePriceResult = resolveCacheWriteTtlPrice(
-    schedule,
-    assumptions.ttlTier,
-    regionalMultiplier,
-    effectiveInputRate,
-  )
-  if (writePriceResult.status === 'missing_ttl_tier') {
-    const detail = writePriceResult.unknownDetail!
-    return {
-      ...makeNotApplied('skipped_missing_user_assumptions', detail, detail.message),
-      missingAssumptionDetails: [detail],
-      spendAfterCacheCompleteUsd: null,
-    }
-  }
-  if (writePriceResult.status === 'incomplete_pricing' || writePriceResult.usdPerMillionTokens === null) {
-    const detail = writePriceResult.unknownDetail!
-    return {
-      ...makeNotApplied('blocked_incomplete_pricing', detail, detail.message),
-      incompletePricingDetails: [detail],
-      spendAfterCacheCompleteUsd: null,
-    }
-  }
-
   // Compute exact hit fraction and token conservation
   const { hitFraction, writeFraction, warnings } = computeCacheHitFraction(assumptions, m)
   const uncachedTailTokens = m * (tIn - rawPrefixTokensPerReq)
@@ -768,13 +810,87 @@ function evaluateCachingStage(params: {
   const conservationOk =
     Math.abs(uncachedTailTokens + cacheWriteTokens + cacheReadTokens - totalInputTokens) < 1e-6
 
+  let writePriceUsdPerMillion = 0
+  if (writeFraction > 0) {
+    const writePriceResult = resolveCacheWriteTtlPrice(
+      schedule,
+      assumptions.ttlTier,
+      regionalMultiplier,
+      effectiveInputRate,
+      options.priorityOrFastMode ?? false,
+    )
+    if (writePriceResult.status === 'missing_ttl_tier') {
+      const detail = writePriceResult.unknownDetail!
+      return {
+        ...makeNotApplied('skipped_missing_user_assumptions', detail, detail.message),
+        missingAssumptionDetails: [detail],
+        spendAfterCacheCompleteUsd: null,
+        spendAfterCacheLowerBoundUsd: null,
+      }
+    }
+    if (
+      writePriceResult.status === 'incomplete_pricing' ||
+      writePriceResult.usdPerMillionTokens === null
+    ) {
+      const detail = writePriceResult.unknownDetail!
+      return {
+        breakdown: {
+          isEstimate: true,
+          savingsCertainty: 'not_estimated_missing_assumptions',
+          cacheScenarioProfile: 'not_applied',
+          totalInputTokens,
+          eligiblePrefixTokens,
+          uncachedTailTokens: totalInputTokens,
+          cacheWriteTokens: 0,
+          cacheReadTokens: 0,
+          tokenConservationVerified: true,
+          cacheHitFractionUsed: null,
+          uncachedTailUsd: cleanZero((totalInputTokens / 1_000_000) * effectiveInputRate),
+          cacheWriteUsd: null,
+          cacheReadUsd: null,
+          cacheStorageUsd: null,
+          cacheStorageStatus: schedule.cacheStorage.status,
+          totalCachePhaseInputUsd: null,
+          lowerBoundExcludingUnknownStorageUsd: null,
+          disclaimer: 'Caching calculation blocked due to unverified or undocumented cache write price.',
+        },
+        lever: {
+          leverId: 'prefix_caching',
+          label: 'Prompt prefix caching',
+          status: 'blocked_incomplete_pricing',
+          trafficShareAffectedPct: workload.cacheablePrefixShare,
+          isEstimate: true,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: cleanZero(baselineTotalUsd),
+          spendAfterUsd: null,
+          monthlySavingsUsd: null,
+          unknownDetails: [detail],
+          notes: [detail.message],
+        },
+        incompletePricingDetails: [detail],
+        missingAssumptionDetails: [],
+        spendAfterCacheCompleteUsd: null,
+        spendAfterCacheLowerBoundUsd: null,
+        postCacheComponentsUsd: {
+          uncachedTailUsd: cleanZero((totalInputTokens / 1_000_000) * effectiveInputRate),
+          cacheReadUsd: null,
+          cacheWriteUsd: null,
+          cacheStorageUsd: null,
+          outputUsd: cleanZero(outputUsd),
+        },
+        cachingApplied: false,
+      }
+    }
+    writePriceUsdPerMillion = writePriceResult.usdPerMillionTokens
+  }
+
   const effectiveReadRate =
-    schedule.cachedInputRead.status === 'priced'
-      ? schedule.cachedInputRead.usdPerMillionTokens * regionalMultiplier
+    cachedReadField.status === 'priced'
+      ? cachedReadField.usdPerMillionTokens * regionalMultiplier
       : 0
 
   const uncachedTailUsd = cleanZero((uncachedTailTokens / 1_000_000) * effectiveInputRate)
-  const cacheWriteUsd = cleanZero((cacheWriteTokens / 1_000_000) * writePriceResult.usdPerMillionTokens)
+  const cacheWriteUsd = cleanZero((cacheWriteTokens / 1_000_000) * writePriceUsdPerMillion)
   const cacheReadUsd = cleanZero((cacheReadTokens / 1_000_000) * effectiveReadRate)
   const baselineInputUsd = cleanZero((totalInputTokens / 1_000_000) * effectiveInputRate)
 
@@ -1005,22 +1121,142 @@ function evaluateCachingStage(params: {
   }
 }
 
+function buildUnsupportedExecutionPreferenceLever(params: {
+  pref: Exclude<WorkloadCostOptions['executionPreference'], undefined | 'standard'>
+  entry: ModelCatalogEntry
+  schedule: PricingSchedule
+  spendBeforeUsd: number | null
+}): {
+  lever: OptimizationLeverStep
+  incompletePricingDetail: UnknownDetail | null
+} {
+  const { pref, entry, schedule, spendBeforeUsd } = params
+
+  if (pref === 'batch_api') {
+    const batch = schedule.executionModes.batchApi
+    const isUndocumented = batch.status === 'not_documented'
+    const isNotSupported = batch.status === 'not_supported'
+    const detail: UnknownDetail = {
+      code: isUndocumented ? 'UNDOCUMENTED_PROVIDER_PRICE' : 'UNSUPPORTED_PROVIDER_CAPABILITY',
+      category: 'incomplete_or_unverified_pricing',
+      message: batch.status === 'available' ? '' : batch.reason,
+    }
+    return {
+      lever: {
+        leverId: 'batch_api',
+        label: 'Batch API',
+        status: isNotSupported ? 'skipped_not_eligible' : 'blocked_incomplete_pricing',
+        trafficShareAffectedPct: 0,
+        isEstimate: false,
+        isHypotheticalAssumption: false,
+        spendBeforeUsd,
+        spendAfterUsd: spendBeforeUsd,
+        monthlySavingsUsd: spendBeforeUsd !== null ? 0 : null,
+        unknownDetails: [detail],
+        notes: [detail.message],
+      },
+      incompletePricingDetail: isUndocumented ? detail : null,
+    }
+  }
+
+  if (pref === 'fireworks_spot') {
+    const spot = schedule.executionModes.spot
+    const isUndocumented = spot?.status === 'not_documented'
+    const isNotSupported = !spot || spot.status === 'not_supported'
+    const detail: UnknownDetail = {
+      code: isUndocumented ? 'UNDOCUMENTED_PROVIDER_PRICE' : 'UNSUPPORTED_PROVIDER_CAPABILITY',
+      category: 'incomplete_or_unverified_pricing',
+      message: spot && spot.status !== 'available' ? spot.reason : `Preemptible Spot execution is not available for ${entry.displayName}.`,
+    }
+    return {
+      lever: {
+        leverId: 'fireworks_spot',
+        label: 'Fireworks Spot mode',
+        status: isNotSupported ? 'skipped_not_eligible' : 'blocked_incomplete_pricing',
+        trafficShareAffectedPct: 0,
+        isEstimate: false,
+        isHypotheticalAssumption: false,
+        spendBeforeUsd,
+        spendAfterUsd: spendBeforeUsd,
+        monthlySavingsUsd: spendBeforeUsd !== null ? 0 : null,
+        unknownDetails: [detail],
+        notes: [detail.message],
+      },
+      incompletePricingDetail: isUndocumented ? detail : null,
+    }
+  }
+
+  if (pref === 'fireworks_flex') {
+    const flex = schedule.executionModes.flex
+    const isUndocumented = flex?.status === 'not_documented'
+    const isNotSupported = !flex || flex.status === 'not_supported'
+    const detail: UnknownDetail = {
+      code: isUndocumented ? 'UNDOCUMENTED_PROVIDER_PRICE' : 'UNSUPPORTED_PROVIDER_CAPABILITY',
+      category: 'incomplete_or_unverified_pricing',
+      message: flex && flex.status !== 'available' ? flex.reason : `Fireworks Flex execution is not available for ${entry.displayName}.`,
+    }
+    return {
+      lever: {
+        leverId: 'fireworks_flex',
+        label: 'Fireworks Flex mode',
+        status: isNotSupported ? 'skipped_not_eligible' : 'blocked_incomplete_pricing',
+        trafficShareAffectedPct: 0,
+        isEstimate: false,
+        isHypotheticalAssumption: false,
+        spendBeforeUsd,
+        spendAfterUsd: spendBeforeUsd,
+        monthlySavingsUsd: spendBeforeUsd !== null ? 0 : null,
+        unknownDetails: [detail],
+        notes: [detail.message],
+      },
+      incompletePricingDetail: isUndocumented ? detail : null,
+    }
+  }
+
+  const bg = schedule.executionModes.background
+  const isUndocumented = bg?.status === 'not_documented'
+  const isNotSupported = !bg || bg.status === 'not_supported'
+  const detail: UnknownDetail = {
+    code: isUndocumented ? 'UNDOCUMENTED_PROVIDER_PRICE' : 'UNSUPPORTED_PROVIDER_CAPABILITY',
+    category: 'incomplete_or_unverified_pricing',
+    message: bg && bg.status !== 'available' ? bg.reason : `Background mode (${pref}) is not available on ${entry.displayName}.`,
+  }
+  return {
+    lever: {
+      leverId: 'openai_background',
+      label: `OpenAI Background (${pref})`,
+      status: isNotSupported ? 'skipped_not_eligible' : 'blocked_incomplete_pricing',
+      trafficShareAffectedPct: 0,
+      isEstimate: false,
+      isHypotheticalAssumption: false,
+      spendBeforeUsd,
+      spendAfterUsd: spendBeforeUsd,
+      monthlySavingsUsd: spendBeforeUsd !== null ? 0 : null,
+      unknownDetails: [detail],
+      notes: [detail.message],
+    },
+    incompletePricingDetail: isUndocumented ? detail : null,
+  }
+}
+
 function evaluateExecutionModeStage(params: {
   workload: Workload
   entry: ModelCatalogEntry
   schedule: PricingSchedule
   offPeakSchedule: PricingSchedule | null
+  regionalMultiplier: number
   cacheResult: CachePhaseEvaluation
   options: WorkloadCostOptions
 }): {
-  lever: OptimizationLeverStep
+  levers: OptimizationLeverStep[]
   spendAfterExecCompleteUsd: number | null
   spendAfterExecLowerBoundUsd: number | null
   missingAssumptionDetails: UnknownDetail[]
   incompletePricingDetails: UnknownDetail[]
   deepSeekRange: DeepSeekUtcCostRange | null
 } {
-  const { workload, entry, schedule, offPeakSchedule, cacheResult, options } = params
+  const { workload, entry, schedule, offPeakSchedule, regionalMultiplier, cacheResult, options } =
+    params
   const pref = options.executionPreference ?? 'standard'
   const beforeComplete = cacheResult.spendAfterCacheCompleteUsd
   const beforeLower = cacheResult.spendAfterCacheLowerBoundUsd
@@ -1029,12 +1265,13 @@ function evaluateExecutionModeStage(params: {
   const missingAssumptionDetails: UnknownDetail[] = []
   const incompletePricingDetails: UnknownDetail[] = []
 
-  // DeepSeek time-of-day UTC schedule evaluation runs independently of standard Batch (batchApi is not_supported)
+  // DeepSeek time-of-day UTC schedule evaluation runs independently of standard execution modes
   if (entry.provider === 'deepseek' && offPeakSchedule) {
     const offPeakCacheResult = evaluateCachingStage({
       workload,
       entry,
       schedule: offPeakSchedule,
+      cachedReadField: offPeakSchedule.cachedInputRead,
       effectiveInputRate: offPeakSchedule.inputUsdPerMillion,
       effectiveOutputRate: offPeakSchedule.outputUsdPerMillion,
       regionalMultiplier: 1.0,
@@ -1046,11 +1283,10 @@ function evaluateExecutionModeStage(params: {
       options,
     })
 
-    const peakVal = workingBase ?? 0
+    const peakVal = workingBase
     const offPeakVal =
       offPeakCacheResult.spendAfterCacheCompleteUsd ??
-      offPeakCacheResult.spendAfterCacheLowerBoundUsd ??
-      0
+      offPeakCacheResult.spendAfterCacheLowerBoundUsd
 
     if (options.offPeakUtcSharePct === undefined) {
       const detail: UnknownDetail = {
@@ -1061,75 +1297,118 @@ function evaluateExecutionModeStage(params: {
       }
       missingAssumptionDetails.push(detail)
 
-      if (pref === 'batch_api') {
-        incompletePricingDetails.push({
-          code: 'UNSUPPORTED_PROVIDER_CAPABILITY',
-          category: 'incomplete_or_unverified_pricing',
-          message: schedule.executionModes.batchApi.status === 'available'
-            ? ''
-            : schedule.executionModes.batchApi.reason,
+      const dsLever: OptimizationLeverStep = {
+        leverId: 'deepseek_off_peak',
+        label: 'DeepSeek Off-Peak UTC scheduling',
+        status: 'skipped_missing_user_assumptions',
+        trafficShareAffectedPct: 0,
+        isEstimate: false,
+        isHypotheticalAssumption: false,
+        spendBeforeUsd: workingBase,
+        spendAfterUsd: workingBase,
+        monthlySavingsUsd: workingBase !== null ? 0 : null,
+        unknownDetails: [detail],
+        notes: [
+          peakVal !== null && offPeakVal !== null
+            ? `Verified range: $${offPeakVal.toFixed(4)} (100% Off-Peak) to $${peakVal.toFixed(4)} (100% Peak).`
+            : 'DeepSeek Off-Peak UTC range unavailable because baseline/cache phase has incomplete pricing.',
+        ],
+      }
+
+      const levers: OptimizationLeverStep[] = [dsLever]
+      if (pref !== 'standard') {
+        const unsupported = buildUnsupportedExecutionPreferenceLever({
+          pref,
+          entry,
+          schedule,
+          spendBeforeUsd: beforeComplete,
         })
+        levers.push(unsupported.lever)
+        if (unsupported.incompletePricingDetail) {
+          incompletePricingDetails.push(unsupported.incompletePricingDetail)
+        }
       }
 
       return {
-        lever: {
-          leverId: 'deepseek_off_peak',
-          label: 'DeepSeek Off-Peak UTC scheduling',
-          status: 'skipped_missing_user_assumptions',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: workingBase,
-          spendAfterUsd: workingBase,
-          monthlySavingsUsd: 0,
-          unknownDetails: [detail],
-          notes: [
-            `Verified range: $${offPeakVal.toFixed(4)} (100% Off-Peak) to $${peakVal.toFixed(4)} (100% Peak).`,
-          ],
-        },
+        levers,
         spendAfterExecCompleteUsd: beforeComplete,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails,
         incompletePricingDetails,
-        deepSeekRange: {
-          allOffPeakMonthlyUsd: cleanZero(offPeakVal),
-          allPeakMonthlyUsd: cleanZero(peakVal),
-          offPeakUtcSharePctUsed: null,
-          conservativePointEstimateUsd: cleanZero(peakVal),
-        },
+        deepSeekRange:
+          peakVal !== null && offPeakVal !== null
+            ? {
+                allOffPeakMonthlyUsd: cleanZero(offPeakVal),
+                allPeakMonthlyUsd: cleanZero(peakVal),
+                offPeakUtcSharePctUsed: null,
+                conservativePointEstimateUsd: cleanZero(peakVal),
+              }
+            : null,
       }
     }
 
     const u = options.offPeakUtcSharePct / 100
-    const blended = cleanZero((1 - u) * peakVal + u * offPeakVal)
-    const savings = cleanZero(peakVal - blended)
+    const blended =
+      peakVal !== null && offPeakVal !== null
+        ? cleanZero((1 - u) * peakVal + u * offPeakVal)
+        : null
+    const savings =
+      peakVal !== null && blended !== null ? cleanZero(peakVal - blended) : null
+
+    const dsStatus: OptimizationLeverStep['status'] =
+      u > 0
+        ? beforeComplete !== null
+          ? 'applied_verified'
+          : 'applied_partial_excludes_unknown_pricing'
+        : 'skipped_not_eligible'
+
+    const dsLever: OptimizationLeverStep = {
+      leverId: 'deepseek_off_peak',
+      label: `DeepSeek Off-Peak UTC (${options.offPeakUtcSharePct}% off-peak traffic)`,
+      status: dsStatus,
+      trafficShareAffectedPct: options.offPeakUtcSharePct,
+      isEstimate: false,
+      isHypotheticalAssumption: false,
+      spendBeforeUsd: beforeComplete !== null && peakVal !== null ? cleanZero(peakVal) : null,
+      spendAfterUsd: beforeComplete !== null ? blended : null,
+      monthlySavingsUsd: beforeComplete !== null ? savings : null,
+      unknownDetails: [],
+      notes: [
+        peakVal !== null && offPeakVal !== null
+          ? `Blended ${(100 - options.offPeakUtcSharePct).toFixed(1)}% Peak ($${peakVal.toFixed(4)}) + ${options.offPeakUtcSharePct.toFixed(1)}% Off-Peak ($${offPeakVal.toFixed(4)}).`
+          : 'DeepSeek Off-Peak UTC blend unavailable because baseline/cache phase has incomplete pricing.',
+      ],
+    }
+
+    const levers: OptimizationLeverStep[] = [dsLever]
+    if (pref !== 'standard') {
+      const unsupported = buildUnsupportedExecutionPreferenceLever({
+        pref,
+        entry,
+        schedule,
+        spendBeforeUsd: beforeComplete !== null ? blended : null,
+      })
+      levers.push(unsupported.lever)
+      if (unsupported.incompletePricingDetail) {
+        incompletePricingDetails.push(unsupported.incompletePricingDetail)
+      }
+    }
 
     return {
-      lever: {
-        leverId: 'deepseek_off_peak',
-        label: `DeepSeek Off-Peak UTC (${options.offPeakUtcSharePct}% off-peak traffic)`,
-        status: u > 0 ? 'applied_verified' : 'skipped_not_eligible',
-        trafficShareAffectedPct: options.offPeakUtcSharePct,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete !== null ? cleanZero(peakVal) : null,
-        spendAfterUsd: beforeComplete !== null ? blended : null,
-        monthlySavingsUsd: beforeComplete !== null ? savings : null,
-        unknownDetails: [],
-        notes: [
-          `Blended ${(100 - options.offPeakUtcSharePct).toFixed(1)}% Peak ($${peakVal.toFixed(4)}) + ${options.offPeakUtcSharePct.toFixed(1)}% Off-Peak ($${offPeakVal.toFixed(4)}).`,
-        ],
-      },
+      levers,
       spendAfterExecCompleteUsd: beforeComplete !== null ? blended : null,
-      spendAfterExecLowerBoundUsd: cleanZero(blended),
+      spendAfterExecLowerBoundUsd: beforeLower !== null ? blended : null,
       missingAssumptionDetails: [],
-      incompletePricingDetails: [],
-      deepSeekRange: {
-        allOffPeakMonthlyUsd: cleanZero(offPeakVal),
-        allPeakMonthlyUsd: cleanZero(peakVal),
-        offPeakUtcSharePctUsed: options.offPeakUtcSharePct,
-        conservativePointEstimateUsd: cleanZero(blended),
-      },
+      incompletePricingDetails,
+      deepSeekRange:
+        peakVal !== null && offPeakVal !== null && blended !== null
+          ? {
+              allOffPeakMonthlyUsd: cleanZero(offPeakVal),
+              allPeakMonthlyUsd: cleanZero(peakVal),
+              offPeakUtcSharePctUsed: options.offPeakUtcSharePct,
+              conservativePointEstimateUsd: cleanZero(blended),
+            }
+          : null,
     }
   }
 
@@ -1140,19 +1419,21 @@ function evaluateExecutionModeStage(params: {
         ? `${workload.batchEligibleShare}% of traffic is marked batchEligibleShare, but Batch API requires explicit executionPreference: 'batch_api' opt-in. Standard synchronous execution applied.`
         : 'Standard execution mode active.'
     return {
-      lever: {
-        leverId: 'batch_api',
-        label: 'Batch API / asynchronous execution',
-        status: 'skipped_not_opted_in',
-        trafficShareAffectedPct: 0,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete,
-        spendAfterUsd: beforeComplete,
-        monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-        unknownDetails: [],
-        notes: [note],
-      },
+      levers: [
+        {
+          leverId: 'batch_api',
+          label: 'Batch API / asynchronous execution',
+          status: 'skipped_not_opted_in',
+          trafficShareAffectedPct: 0,
+          isEstimate: false,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: beforeComplete,
+          spendAfterUsd: beforeComplete,
+          monthlySavingsUsd: beforeComplete !== null ? 0 : null,
+          unknownDetails: [],
+          notes: [note],
+        },
+      ],
       spendAfterExecCompleteUsd: beforeComplete,
       spendAfterExecLowerBoundUsd: beforeLower,
       missingAssumptionDetails: [],
@@ -1165,31 +1446,17 @@ function evaluateExecutionModeStage(params: {
   if (pref === 'batch_api') {
     const batch = schedule.executionModes.batchApi
     if (batch.status !== 'available') {
-      const detail: UnknownDetail = {
-        code:
-          batch.status === 'not_documented'
-            ? 'UNDOCUMENTED_PROVIDER_PRICE'
-            : 'UNSUPPORTED_PROVIDER_CAPABILITY',
-        category: 'incomplete_or_unverified_pricing',
-        message: batch.reason,
-      }
-      if (batch.status === 'not_documented') {
-        incompletePricingDetails.push(detail)
+      const unsupported = buildUnsupportedExecutionPreferenceLever({
+        pref: 'batch_api',
+        entry,
+        schedule,
+        spendBeforeUsd: beforeComplete,
+      })
+      if (unsupported.incompletePricingDetail) {
+        incompletePricingDetails.push(unsupported.incompletePricingDetail)
       }
       return {
-        lever: {
-          leverId: 'batch_api',
-          label: 'Batch API',
-          status: 'blocked_incomplete_pricing',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: beforeComplete,
-          monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-          unknownDetails: [detail],
-          notes: [batch.reason],
-        },
+        levers: [unsupported.lever],
         spendAfterExecCompleteUsd: beforeComplete,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails: [],
@@ -1201,19 +1468,21 @@ function evaluateExecutionModeStage(params: {
     const f = workload.batchEligibleShare / 100
     if (f === 0) {
       return {
-        lever: {
-          leverId: 'batch_api',
-          label: 'Batch API',
-          status: 'skipped_not_eligible',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: beforeComplete,
-          monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-          unknownDetails: [],
-          notes: ['executionPreference is batch_api, but workload batchEligibleShare is 0%.'],
-        },
+        levers: [
+          {
+            leverId: 'batch_api',
+            label: 'Batch API',
+            status: 'skipped_not_eligible',
+            trafficShareAffectedPct: 0,
+            isEstimate: false,
+            isHypotheticalAssumption: false,
+            spendBeforeUsd: beforeComplete,
+            spendAfterUsd: beforeComplete,
+            monthlySavingsUsd: beforeComplete !== null ? 0 : null,
+            unknownDetails: [],
+            notes: ['executionPreference is batch_api, but workload batchEligibleShare is 0%.'],
+          },
+        ],
         spendAfterExecCompleteUsd: beforeComplete,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails: [],
@@ -1246,19 +1515,21 @@ function evaluateExecutionModeStage(params: {
     const afterLower = beforeLower !== null ? cleanZero(beforeLower - batchSavings) : null
 
     return {
-      lever: {
-        leverId: 'batch_api',
-        label: `Batch API (${workload.batchEligibleShare}% eligible share)`,
-        status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
-        trafficShareAffectedPct: workload.batchEligibleShare,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
-        spendAfterUsd: afterComplete,
-        monthlySavingsUsd: beforeComplete !== null ? batchSavings : null,
-        unknownDetails: [],
-        notes,
-      },
+      levers: [
+        {
+          leverId: 'batch_api',
+          label: `Batch API (${workload.batchEligibleShare}% eligible share)`,
+          status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
+          trafficShareAffectedPct: workload.batchEligibleShare,
+          isEstimate: false,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
+          spendAfterUsd: afterComplete,
+          monthlySavingsUsd: beforeComplete !== null ? batchSavings : null,
+          unknownDetails: [],
+          notes,
+        },
+      ],
       spendAfterExecCompleteUsd: afterComplete,
       spendAfterExecLowerBoundUsd: afterLower,
       missingAssumptionDetails: [],
@@ -1271,29 +1542,21 @@ function evaluateExecutionModeStage(params: {
   if (pref === 'fireworks_spot') {
     const spot = schedule.executionModes.spot
     if (!spot || spot.status !== 'available') {
-      const detail: UnknownDetail = {
-        code: 'UNSUPPORTED_PROVIDER_CAPABILITY',
-        category: 'incomplete_or_unverified_pricing',
-        message: `Preemptible Spot execution is not available for ${entry.displayName}.`,
+      const unsupported = buildUnsupportedExecutionPreferenceLever({
+        pref: 'fireworks_spot',
+        entry,
+        schedule,
+        spendBeforeUsd: beforeComplete,
+      })
+      if (unsupported.incompletePricingDetail) {
+        incompletePricingDetails.push(unsupported.incompletePricingDetail)
       }
       return {
-        lever: {
-          leverId: 'fireworks_spot',
-          label: 'Fireworks Spot mode',
-          status: 'blocked_incomplete_pricing',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: beforeComplete,
-          monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-          unknownDetails: [detail],
-          notes: [detail.message],
-        },
+        levers: [unsupported.lever],
         spendAfterExecCompleteUsd: beforeComplete,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails: [],
-        incompletePricingDetails: [],
+        incompletePricingDetails,
         deepSeekRange: null,
       }
     }
@@ -1307,19 +1570,21 @@ function evaluateExecutionModeStage(params: {
       }
       missingAssumptionDetails.push(detail)
       return {
-        lever: {
-          leverId: 'fireworks_spot',
-          label: 'Fireworks Spot mode',
-          status: 'skipped_missing_user_assumptions',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: null,
-          monthlySavingsUsd: null,
-          unknownDetails: [detail],
-          notes: [detail.message],
-        },
+        levers: [
+          {
+            leverId: 'fireworks_spot',
+            label: 'Fireworks Spot mode',
+            status: 'skipped_missing_user_assumptions',
+            trafficShareAffectedPct: 0,
+            isEstimate: false,
+            isHypotheticalAssumption: false,
+            spendBeforeUsd: beforeComplete,
+            spendAfterUsd: null,
+            monthlySavingsUsd: null,
+            unknownDetails: [detail],
+            notes: [detail.message],
+          },
+        ],
         spendAfterExecCompleteUsd: null,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails,
@@ -1329,35 +1594,113 @@ function evaluateExecutionModeStage(params: {
     }
 
     const f = options.spotEligibleSharePct / 100
+    if (f === 0) {
+      return {
+        levers: [
+          {
+            leverId: 'fireworks_spot',
+            label: 'Fireworks Preemptible Spot (0% traffic)',
+            status: 'skipped_not_eligible',
+            trafficShareAffectedPct: 0,
+            isEstimate: false,
+            isHypotheticalAssumption: false,
+            spendBeforeUsd: beforeComplete,
+            spendAfterUsd: beforeComplete,
+            monthlySavingsUsd: beforeComplete !== null ? 0 : null,
+            unknownDetails: [],
+            notes: ['spotEligibleSharePct is 0%; Spot pricing not applied.'],
+          },
+        ],
+        spendAfterExecCompleteUsd: beforeComplete,
+        spendAfterExecLowerBoundUsd: beforeLower,
+        missingAssumptionDetails: [],
+        incompletePricingDetails: [],
+        deepSeekRange: null,
+      }
+    }
+
     const m = workload.monthlyRequests
     const bd = cacheResult.breakdown
-    const spotTail = ((bd.uncachedTailTokens / 1_000_000) * spot.inputUsdPerMillion)
-    const spotWrite = ((bd.cacheWriteTokens / 1_000_000) * spot.inputUsdPerMillion)
-    const spotReadRate = spot.cachedInputRead.status === 'priced' ? spot.cachedInputRead.usdPerMillionTokens : 0
-    const spotRead = ((bd.cacheReadTokens / 1_000_000) * spotReadRate)
-    const spotOut = (((m * workload.avgOutputTokens) / 1_000_000) * spot.outputUsdPerMillion)
-    const fullSpotCost = cleanZero(spotTail + spotWrite + spotRead + spotOut)
-    const currentWorking = workingBase ?? 0
-    const spotSavings = cleanZero(f * (currentWorking - fullSpotCost))
+    const spotNotes: string[] = [
+      `Applied preemptible Spot rates ($${(spot.inputUsdPerMillion * regionalMultiplier).toFixed(4)}/$${(spot.outputUsdPerMillion * regionalMultiplier).toFixed(4)}) strictly to user-specified ${options.spotEligibleSharePct}% traffic share.`,
+    ]
+
+    let spotReadRate = 0
+    if (bd.cacheReadTokens > 0) {
+      if (spot.cachedInputRead.status === 'priced') {
+        spotReadRate = spot.cachedInputRead.usdPerMillionTokens * regionalMultiplier
+      } else if (spot.cachedInputRead.status === 'zero_price') {
+        spotReadRate = 0
+      } else if (spot.cachedInputRead.status === 'not_supported') {
+        spotReadRate = spot.inputUsdPerMillion * regionalMultiplier
+        spotNotes.push(
+          'Fireworks Spot does not support discounted cached reads; billed cached read tokens on Spot share at Spot input rate.',
+        )
+      } else {
+        const detail: UnknownDetail = {
+          code:
+            spot.cachedInputRead.status === 'not_verified'
+              ? 'UNVERIFIED_PROVIDER_PRICE'
+              : 'UNDOCUMENTED_PROVIDER_PRICE',
+          category: 'incomplete_or_unverified_pricing',
+          message: spot.cachedInputRead.reason,
+        }
+        incompletePricingDetails.push(detail)
+        return {
+          levers: [
+            {
+              leverId: 'fireworks_spot',
+              label: `Fireworks Preemptible Spot (${options.spotEligibleSharePct}% traffic)`,
+              status: 'blocked_incomplete_pricing',
+              trafficShareAffectedPct: options.spotEligibleSharePct,
+              isEstimate: false,
+              isHypotheticalAssumption: false,
+              spendBeforeUsd: beforeComplete,
+              spendAfterUsd: null,
+              monthlySavingsUsd: null,
+              unknownDetails: [detail],
+              notes: [detail.message],
+            },
+          ],
+          spendAfterExecCompleteUsd: null,
+          spendAfterExecLowerBoundUsd: null,
+          missingAssumptionDetails: [],
+          incompletePricingDetails,
+          deepSeekRange: null,
+        }
+      }
+    }
+
+    const spotTail =
+      (bd.uncachedTailTokens / 1_000_000) * (spot.inputUsdPerMillion * regionalMultiplier)
+    const spotWrite =
+      (bd.cacheWriteTokens / 1_000_000) * (spot.inputUsdPerMillion * regionalMultiplier)
+    const spotRead = (bd.cacheReadTokens / 1_000_000) * spotReadRate
+    const spotOut =
+      ((m * workload.avgOutputTokens) / 1_000_000) *
+      (spot.outputUsdPerMillion * regionalMultiplier)
+    const spotStorage = bd.cacheStorageUsd ?? 0
+    const fullSpotCost = cleanZero(spotTail + spotWrite + spotRead + spotOut + spotStorage)
+    const spotSavings = workingBase !== null ? cleanZero(f * (workingBase - fullSpotCost)) : 0
     const afterComplete = beforeComplete !== null ? cleanZero(beforeComplete - spotSavings) : null
     const afterLower = beforeLower !== null ? cleanZero(beforeLower - spotSavings) : null
 
     return {
-      lever: {
-        leverId: 'fireworks_spot',
-        label: `Fireworks Preemptible Spot (${options.spotEligibleSharePct}% traffic)`,
-        status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
-        trafficShareAffectedPct: options.spotEligibleSharePct,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
-        spendAfterUsd: afterComplete,
-        monthlySavingsUsd: beforeComplete !== null ? spotSavings : null,
-        unknownDetails: [],
-        notes: [
-          `Applied preemptible Spot rates ($${spot.inputUsdPerMillion}/$${spot.outputUsdPerMillion}) strictly to user-specified ${options.spotEligibleSharePct}% traffic share.`,
-        ],
-      },
+      levers: [
+        {
+          leverId: 'fireworks_spot',
+          label: `Fireworks Preemptible Spot (${options.spotEligibleSharePct}% traffic)`,
+          status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
+          trafficShareAffectedPct: options.spotEligibleSharePct,
+          isEstimate: false,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
+          spendAfterUsd: afterComplete,
+          monthlySavingsUsd: beforeComplete !== null ? spotSavings : null,
+          unknownDetails: [],
+          notes: spotNotes,
+        },
+      ],
       spendAfterExecCompleteUsd: afterComplete,
       spendAfterExecLowerBoundUsd: afterLower,
       missingAssumptionDetails: [],
@@ -1370,31 +1713,17 @@ function evaluateExecutionModeStage(params: {
   if (pref === 'fireworks_flex') {
     const flex = schedule.executionModes.flex
     if (!flex || flex.status !== 'available') {
-      const isUndocumented = flex?.status === 'not_documented'
-      const detail: UnknownDetail = {
-        code: isUndocumented ? 'UNDOCUMENTED_PROVIDER_PRICE' : 'UNSUPPORTED_PROVIDER_CAPABILITY',
-        category: 'incomplete_or_unverified_pricing',
-        message: flex
-          ? flex.reason
-          : `Fireworks Flex execution is not available for ${entry.displayName}.`,
-      }
-      if (isUndocumented) {
-        incompletePricingDetails.push(detail)
+      const unsupported = buildUnsupportedExecutionPreferenceLever({
+        pref: 'fireworks_flex',
+        entry,
+        schedule,
+        spendBeforeUsd: beforeComplete,
+      })
+      if (unsupported.incompletePricingDetail) {
+        incompletePricingDetails.push(unsupported.incompletePricingDetail)
       }
       return {
-        lever: {
-          leverId: 'fireworks_flex',
-          label: 'Fireworks Flex mode',
-          status: 'blocked_incomplete_pricing',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: beforeComplete,
-          monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-          unknownDetails: [detail],
-          notes: [detail.message],
-        },
+        levers: [unsupported.lever],
         spendAfterExecCompleteUsd: beforeComplete,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails: [],
@@ -1412,19 +1741,21 @@ function evaluateExecutionModeStage(params: {
       }
       missingAssumptionDetails.push(detail)
       return {
-        lever: {
-          leverId: 'fireworks_flex',
-          label: 'Fireworks Flex mode',
-          status: 'skipped_missing_user_assumptions',
-          trafficShareAffectedPct: 0,
-          isEstimate: false,
-          isHypotheticalAssumption: false,
-          spendBeforeUsd: beforeComplete,
-          spendAfterUsd: null,
-          monthlySavingsUsd: null,
-          unknownDetails: [detail],
-          notes: [detail.message],
-        },
+        levers: [
+          {
+            leverId: 'fireworks_flex',
+            label: 'Fireworks Flex mode',
+            status: 'skipped_missing_user_assumptions',
+            trafficShareAffectedPct: 0,
+            isEstimate: false,
+            isHypotheticalAssumption: false,
+            spendBeforeUsd: beforeComplete,
+            spendAfterUsd: null,
+            monthlySavingsUsd: null,
+            unknownDetails: [detail],
+            notes: [detail.message],
+          },
+        ],
         spendAfterExecCompleteUsd: null,
         spendAfterExecLowerBoundUsd: beforeLower,
         missingAssumptionDetails,
@@ -1434,35 +1765,113 @@ function evaluateExecutionModeStage(params: {
     }
 
     const f = options.flexEligibleSharePct / 100
+    if (f === 0) {
+      return {
+        levers: [
+          {
+            leverId: 'fireworks_flex',
+            label: 'Fireworks Queued Flex (0% traffic)',
+            status: 'skipped_not_eligible',
+            trafficShareAffectedPct: 0,
+            isEstimate: false,
+            isHypotheticalAssumption: false,
+            spendBeforeUsd: beforeComplete,
+            spendAfterUsd: beforeComplete,
+            monthlySavingsUsd: beforeComplete !== null ? 0 : null,
+            unknownDetails: [],
+            notes: ['flexEligibleSharePct is 0%; Flex pricing not applied.'],
+          },
+        ],
+        spendAfterExecCompleteUsd: beforeComplete,
+        spendAfterExecLowerBoundUsd: beforeLower,
+        missingAssumptionDetails: [],
+        incompletePricingDetails: [],
+        deepSeekRange: null,
+      }
+    }
+
     const m = workload.monthlyRequests
     const bd = cacheResult.breakdown
-    const flexTail = (bd.uncachedTailTokens / 1_000_000) * flex.inputUsdPerMillion
-    const flexWrite = (bd.cacheWriteTokens / 1_000_000) * flex.inputUsdPerMillion
-    const flexReadRate = flex.cachedInputRead.status === 'priced' ? flex.cachedInputRead.usdPerMillionTokens : 0
+    const flexNotes: string[] = [
+      `Applied queued Flex rates ($${(flex.inputUsdPerMillion * regionalMultiplier).toFixed(4)}/$${(flex.outputUsdPerMillion * regionalMultiplier).toFixed(4)}) strictly to ${options.flexEligibleSharePct}% traffic share.`,
+    ]
+
+    let flexReadRate = 0
+    if (bd.cacheReadTokens > 0) {
+      if (flex.cachedInputRead.status === 'priced') {
+        flexReadRate = flex.cachedInputRead.usdPerMillionTokens * regionalMultiplier
+      } else if (flex.cachedInputRead.status === 'zero_price') {
+        flexReadRate = 0
+      } else if (flex.cachedInputRead.status === 'not_supported') {
+        flexReadRate = flex.inputUsdPerMillion * regionalMultiplier
+        flexNotes.push(
+          'Fireworks Flex does not support discounted cached reads; billed cached read tokens on Flex share at Flex input rate.',
+        )
+      } else {
+        const detail: UnknownDetail = {
+          code:
+            flex.cachedInputRead.status === 'not_verified'
+              ? 'UNVERIFIED_PROVIDER_PRICE'
+              : 'UNDOCUMENTED_PROVIDER_PRICE',
+          category: 'incomplete_or_unverified_pricing',
+          message: flex.cachedInputRead.reason,
+        }
+        incompletePricingDetails.push(detail)
+        return {
+          levers: [
+            {
+              leverId: 'fireworks_flex',
+              label: `Fireworks Queued Flex (${options.flexEligibleSharePct}% traffic)`,
+              status: 'blocked_incomplete_pricing',
+              trafficShareAffectedPct: options.flexEligibleSharePct,
+              isEstimate: false,
+              isHypotheticalAssumption: false,
+              spendBeforeUsd: beforeComplete,
+              spendAfterUsd: null,
+              monthlySavingsUsd: null,
+              unknownDetails: [detail],
+              notes: [detail.message],
+            },
+          ],
+          spendAfterExecCompleteUsd: null,
+          spendAfterExecLowerBoundUsd: null,
+          missingAssumptionDetails: [],
+          incompletePricingDetails,
+          deepSeekRange: null,
+        }
+      }
+    }
+
+    const flexTail =
+      (bd.uncachedTailTokens / 1_000_000) * (flex.inputUsdPerMillion * regionalMultiplier)
+    const flexWrite =
+      (bd.cacheWriteTokens / 1_000_000) * (flex.inputUsdPerMillion * regionalMultiplier)
     const flexRead = (bd.cacheReadTokens / 1_000_000) * flexReadRate
-    const flexOut = ((m * workload.avgOutputTokens) / 1_000_000) * flex.outputUsdPerMillion
-    const fullFlexCost = cleanZero(flexTail + flexWrite + flexRead + flexOut)
-    const currentWorking = workingBase ?? 0
-    const flexSavings = cleanZero(f * (currentWorking - fullFlexCost))
+    const flexOut =
+      ((m * workload.avgOutputTokens) / 1_000_000) *
+      (flex.outputUsdPerMillion * regionalMultiplier)
+    const flexStorage = bd.cacheStorageUsd ?? 0
+    const fullFlexCost = cleanZero(flexTail + flexWrite + flexRead + flexOut + flexStorage)
+    const flexSavings = workingBase !== null ? cleanZero(f * (workingBase - fullFlexCost)) : 0
     const afterComplete = beforeComplete !== null ? cleanZero(beforeComplete - flexSavings) : null
     const afterLower = beforeLower !== null ? cleanZero(beforeLower - flexSavings) : null
 
     return {
-      lever: {
-        leverId: 'fireworks_flex',
-        label: `Fireworks Queued Flex (${options.flexEligibleSharePct}% traffic)`,
-        status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
-        trafficShareAffectedPct: options.flexEligibleSharePct,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
-        spendAfterUsd: afterComplete,
-        monthlySavingsUsd: beforeComplete !== null ? flexSavings : null,
-        unknownDetails: [],
-        notes: [
-          `Applied queued Flex rates ($${flex.inputUsdPerMillion}/$${flex.outputUsdPerMillion}) strictly to ${options.flexEligibleSharePct}% traffic share.`,
-        ],
-      },
+      levers: [
+        {
+          leverId: 'fireworks_flex',
+          label: `Fireworks Queued Flex (${options.flexEligibleSharePct}% traffic)`,
+          status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
+          trafficShareAffectedPct: options.flexEligibleSharePct,
+          isEstimate: false,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
+          spendAfterUsd: afterComplete,
+          monthlySavingsUsd: beforeComplete !== null ? flexSavings : null,
+          unknownDetails: [],
+          notes: flexNotes,
+        },
+      ],
       spendAfterExecCompleteUsd: afterComplete,
       spendAfterExecLowerBoundUsd: afterLower,
       missingAssumptionDetails: [],
@@ -1474,29 +1883,21 @@ function evaluateExecutionModeStage(params: {
   // OpenAI Background 2h / 8h
   const bg = schedule.executionModes.background
   if (!bg || bg.status !== 'available') {
-    const detail: UnknownDetail = {
-      code: 'UNSUPPORTED_PROVIDER_CAPABILITY',
-      category: 'incomplete_or_unverified_pricing',
-      message: `Background mode (${pref}) is not available on ${entry.displayName}.`,
+    const unsupported = buildUnsupportedExecutionPreferenceLever({
+      pref,
+      entry,
+      schedule,
+      spendBeforeUsd: beforeComplete,
+    })
+    if (unsupported.incompletePricingDetail) {
+      incompletePricingDetails.push(unsupported.incompletePricingDetail)
     }
     return {
-      lever: {
-        leverId: 'openai_background',
-        label: `OpenAI Background (${pref})`,
-        status: 'blocked_incomplete_pricing',
-        trafficShareAffectedPct: 0,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete,
-        spendAfterUsd: beforeComplete,
-        monthlySavingsUsd: beforeComplete !== null ? 0 : null,
-        unknownDetails: [detail],
-        notes: [detail.message],
-      },
+      levers: [unsupported.lever],
       spendAfterExecCompleteUsd: beforeComplete,
       spendAfterExecLowerBoundUsd: beforeLower,
       missingAssumptionDetails: [],
-      incompletePricingDetails: [],
+      incompletePricingDetails,
       deepSeekRange: null,
     }
   }
@@ -1509,19 +1910,21 @@ function evaluateExecutionModeStage(params: {
     }
     missingAssumptionDetails.push(detail)
     return {
-      lever: {
-        leverId: 'openai_background',
-        label: `OpenAI Background (${pref})`,
-        status: 'skipped_missing_user_assumptions',
-        trafficShareAffectedPct: 0,
-        isEstimate: false,
-        isHypotheticalAssumption: false,
-        spendBeforeUsd: beforeComplete,
-        spendAfterUsd: null,
-        monthlySavingsUsd: null,
-        unknownDetails: [detail],
-        notes: [detail.message],
-      },
+      levers: [
+        {
+          leverId: 'openai_background',
+          label: `OpenAI Background (${pref})`,
+          status: 'skipped_missing_user_assumptions',
+          trafficShareAffectedPct: 0,
+          isEstimate: false,
+          isHypotheticalAssumption: false,
+          spendBeforeUsd: beforeComplete,
+          spendAfterUsd: null,
+          monthlySavingsUsd: null,
+          unknownDetails: [detail],
+          notes: [detail.message],
+        },
+      ],
       spendAfterExecCompleteUsd: null,
       spendAfterExecLowerBoundUsd: beforeLower,
       missingAssumptionDetails,
@@ -1542,21 +1945,23 @@ function evaluateExecutionModeStage(params: {
   const afterLower = beforeLower !== null ? cleanZero(beforeLower - bgSavings) : null
 
   return {
-    lever: {
-      leverId: 'openai_background',
-      label: `OpenAI Background ${targetWindowPrefix} (-${(discountFraction * 100).toFixed(0)}% on ${options.backgroundEligibleSharePct}% share)`,
-      status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
-      trafficShareAffectedPct: options.backgroundEligibleSharePct,
-      isEstimate: false,
-      isHypotheticalAssumption: false,
-      spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
-      spendAfterUsd: afterComplete,
-      monthlySavingsUsd: beforeComplete !== null ? bgSavings : null,
-      unknownDetails: [],
-      notes: [
-        `Applied ${(discountFraction * 100).toFixed(0)}% Background discount to uncached input + output of ${options.backgroundEligibleSharePct}% traffic share.`,
-      ],
-    },
+    levers: [
+      {
+        leverId: 'openai_background',
+        label: `OpenAI Background ${targetWindowPrefix} (-${(discountFraction * 100).toFixed(0)}% on ${options.backgroundEligibleSharePct}% share)`,
+        status: beforeComplete !== null ? 'applied_verified' : 'applied_partial_excludes_unknown_pricing',
+        trafficShareAffectedPct: options.backgroundEligibleSharePct,
+        isEstimate: false,
+        isHypotheticalAssumption: false,
+        spendBeforeUsd: beforeComplete !== null ? cleanZero(beforeComplete) : null,
+        spendAfterUsd: afterComplete,
+        monthlySavingsUsd: beforeComplete !== null ? bgSavings : null,
+        unknownDetails: [],
+        notes: [
+          `Applied ${(discountFraction * 100).toFixed(0)}% Background discount to uncached input + output of ${options.backgroundEligibleSharePct}% traffic share.`,
+        ],
+      },
+    ],
     spendAfterExecCompleteUsd: afterComplete,
     spendAfterExecLowerBoundUsd: afterLower,
     missingAssumptionDetails: [],
@@ -1731,7 +2136,7 @@ function buildCostOnlyAlternatives(params: {
 
     const evidence = candidate.taskEvidence[taskCategory]
     const contextViolation = checkContextAndOutputLimits(workload, candidate)
-    const { primarySchedule } = selectStandardOrThresholdSchedule(
+    const { primarySchedule, offPeakSchedule } = selectStandardOrThresholdSchedule(
       candidate,
       workload.avgInputTokens,
       asOfDate,
@@ -1753,15 +2158,32 @@ function buildCostOnlyAlternatives(params: {
       const rateInfo = resolveEffectiveUnitRates(candidate, primarySchedule, {
         regionalResidency: options.regionalResidency,
       })
-      projectedBaselineUsd = cleanZero(
+      const peakBaselineUsd = cleanZero(
         ((workload.monthlyRequests * workload.avgInputTokens) / 1_000_000) *
           rateInfo.inputUsdPerMillion +
           ((workload.monthlyRequests * workload.avgOutputTokens) / 1_000_000) *
             rateInfo.outputUsdPerMillion,
       )
-      if (candidate.provider === 'deepseek' && options.offPeakUtcSharePct === undefined) {
-        projectedStatus = 'conservative_estimate_with_range'
-        warnings.push('DeepSeek candidate priced at conservative Peak rate (missing offPeakUtcSharePct).')
+      if (candidate.provider === 'deepseek' && offPeakSchedule) {
+        const offPeakBaselineUsd = cleanZero(
+          ((workload.monthlyRequests * workload.avgInputTokens) / 1_000_000) *
+            offPeakSchedule.inputUsdPerMillion +
+            ((workload.monthlyRequests * workload.avgOutputTokens) / 1_000_000) *
+              offPeakSchedule.outputUsdPerMillion,
+        )
+        if (options.offPeakUtcSharePct !== undefined) {
+          const u = options.offPeakUtcSharePct / 100
+          projectedBaselineUsd = cleanZero((1 - u) * peakBaselineUsd + u * offPeakBaselineUsd)
+          projectedStatus = 'complete_verified'
+        } else {
+          projectedBaselineUsd = peakBaselineUsd
+          projectedStatus = 'conservative_estimate_with_range'
+          warnings.push(
+            `DeepSeek candidate priced at conservative Peak rate ($${peakBaselineUsd.toFixed(4)}/mo; verified Off-Peak floor $${offPeakBaselineUsd.toFixed(4)}/mo; missing offPeakUtcSharePct).`,
+          )
+        }
+      } else {
+        projectedBaselineUsd = peakBaselineUsd
       }
     }
 
@@ -1804,6 +2226,14 @@ export function assessWorkloadCost(
   workload: Workload,
   optionsInput: WorkloadCostOptions = {},
 ): WorkloadCostAssessment {
+  return assessWorkloadCostWithCatalog(workload, optionsInput, MODEL_CATALOG)
+}
+
+export function assessWorkloadCostWithCatalog(
+  workload: Workload,
+  optionsInput: WorkloadCostOptions = {},
+  catalog: readonly ModelCatalogEntry[] = MODEL_CATALOG,
+): WorkloadCostAssessment {
   const parsedOptions = workloadCostOptionsSchema.safeParse(optionsInput)
   if (!parsedOptions.success) {
     const firstIssue = parsedOptions.error.issues[0]
@@ -1817,6 +2247,7 @@ export function assessWorkloadCost(
   const { entry, resolutionStatus } = resolveCatalogEntryForWorkload(
     workload,
     options.catalogIdOverride,
+    catalog,
   )
 
   if (!entry) {
@@ -2016,7 +2447,7 @@ export function assessWorkloadCost(
     rateInfo.outputUsdPerMillion
   const baselineTotalUsd = cleanZero(baselineInputUsd + baselineOutputUsd)
 
-  const minPrefix = entry.cachingPolicy.implicitCaching.minimumTokens ?? 0
+  const minPrefix = resolveMinCachePrefixTokens(entry, options.cacheReuseAssumptions) ?? 0
   const rawPrefixTokensPerReq = workload.avgInputTokens * (workload.cacheablePrefixShare / 100)
   const eligiblePrefixPerReq = rawPrefixTokensPerReq >= minPrefix ? rawPrefixTokensPerReq : 0
 
@@ -2025,9 +2456,11 @@ export function assessWorkloadCost(
       ? computeBreakEvenAnalysis({
           entry,
           schedule: primarySchedule,
+          cachedReadField: rateInfo.cachedReadField,
           eligiblePrefixTokensPerReq: eligiblePrefixPerReq,
           effectiveInputRate: rateInfo.inputUsdPerMillion,
           regionalMultiplier: rateInfo.regionalMultiplier,
+          priorityOrFastMode: options.priorityOrFastMode,
           assumptions: options.cacheReuseAssumptions,
         })
       : null
@@ -2036,6 +2469,7 @@ export function assessWorkloadCost(
     workload,
     entry,
     schedule: primarySchedule,
+    cachedReadField: rateInfo.cachedReadField,
     effectiveInputRate: rateInfo.inputUsdPerMillion,
     effectiveOutputRate: rateInfo.outputUsdPerMillion,
     regionalMultiplier: rateInfo.regionalMultiplier,
@@ -2048,6 +2482,7 @@ export function assessWorkloadCost(
     entry,
     schedule: primarySchedule,
     offPeakSchedule,
+    regionalMultiplier: rateInfo.regionalMultiplier,
     cacheResult: cacheStage,
     options,
   })
@@ -2150,7 +2585,7 @@ export function assessWorkloadCost(
     deepSeekUtcRange: execStage.deepSeekRange,
     separatedCacheBreakdown: cacheStage.breakdown,
     cacheBreakEven,
-    leverWaterfall: [cacheStage.lever, execStage.lever, committedStage.lever],
+    leverWaterfall: [cacheStage.lever, ...execStage.levers, committedStage.lever],
     costOnlyAlternativeComparisons: comparisons,
     forwardScheduleWarnings: entry.unverifiedScheduleLimitations,
     explanationSummary: explanations,
@@ -2167,11 +2602,18 @@ export function assessPortfolioCosts(
   workloads: readonly Workload[],
   optionsByWorkloadId: Readonly<Record<string, WorkloadCostOptions>> = {},
 ): PortfolioCostSummary {
-  const defaultAsOfDate =
-    Object.values(optionsByWorkloadId).find((o) => o?.asOfDate)?.asOfDate ?? CATALOG_RESEARCH_DATE
+  const effectiveDates = workloads.map(
+    (workload) => optionsByWorkloadId[workload.id]?.asOfDate ?? CATALOG_RESEARCH_DATE,
+  )
+  const distinctDates = Array.from(new Set(effectiveDates))
+  const portfolioAsOfDate =
+    distinctDates.length === 1 ? distinctDates[0] : CATALOG_RESEARCH_DATE
 
   const assessments = workloads.map((workload) =>
-    assessWorkloadCost(workload, optionsByWorkloadId[workload.id] ?? { asOfDate: defaultAsOfDate }),
+    assessWorkloadCost(
+      workload,
+      optionsByWorkloadId[workload.id] ?? { asOfDate: CATALOG_RESEARCH_DATE },
+    ),
   )
 
   const completeIds: string[] = []
@@ -2253,7 +2695,7 @@ export function assessPortfolioCosts(
     unresolvedIds.length === 0
 
   return {
-    asOfDate: defaultAsOfDate,
+    asOfDate: portfolioAsOfDate,
     portfolioStatus: allComplete
       ? 'all_complete_verified'
       : 'contains_partial_ranges_missing_assumptions_invalid_or_unresolved',

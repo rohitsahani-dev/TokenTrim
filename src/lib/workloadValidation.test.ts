@@ -14,7 +14,13 @@ import {
   saveWorkloads,
   type StorageLike,
 } from './workloadStorage'
-import type { WorkloadInput } from '../types/workload'
+import { MODEL_CATALOG } from '../data/modelCatalog'
+import { assessPortfolioCosts } from './costEngine'
+import {
+  PROVIDER_META,
+  WORKLOAD_PROVIDERS,
+  type WorkloadInput,
+} from '../types/workload'
 
 function makeValidInput(overrides: Partial<WorkloadInput> = {}): WorkloadInput {
   return {
@@ -247,5 +253,46 @@ describe('workloadStorage', () => {
 
     const restored = loadWorkloads(storage)
     expect(restored).toEqual(DEFAULT_SEED_WORKLOADS)
+  })
+
+  it('resolves all three starter seed workloads against the verified model catalog without migrating existing storage', () => {
+    const portfolio = assessPortfolioCosts(DEFAULT_SEED_WORKLOADS)
+
+    expect(portfolio.unresolvedModelWorkloads.workloadsCount).toBe(0)
+    expect(portfolio.completeVerifiedWorkloads.workloadsCount).toBe(3)
+    expect(portfolio.workloadAssessments.map((a) => a.resolvedCatalogId)).toEqual([
+      'openai:gpt-4.1',
+      'anthropic:claude-sonnet-5-5',
+      'google:gemini-3.5-flash-lite',
+    ])
+    for (const assessment of portfolio.workloadAssessments) {
+      expect(assessment.unoptimizedBaselineMonthlyUsd).not.toBeNull()
+      expect(assessment.unoptimizedBaselineMonthlyUsd).toBeGreaterThan(0)
+    }
+
+    for (const providerKey of WORKLOAD_PROVIDERS) {
+      const example = PROVIDER_META[providerKey].exampleModel
+      const matched = MODEL_CATALOG.find(
+        (entry) => entry.provider === providerKey && entry.apiModelId === example,
+      )
+      expect(matched).toBeDefined()
+      expect(matched?.lifecycleStatus).toBe('active')
+    }
+
+    // Existing persisted workloads (including legacy user records) must remain untouched
+    const legacyRecord = {
+      ...DEFAULT_SEED_WORKLOADS[1],
+      id: 'user-custom-1',
+      name: 'Existing User Pipeline',
+      currentModel: 'Claude Sonnet 4',
+    }
+    const existingStorage = createMemoryStorage({
+      [WORKLOADS_STORAGE_KEY]: JSON.stringify([legacyRecord]),
+    })
+    const loaded = loadWorkloads(existingStorage)
+    expect(loaded).toEqual([legacyRecord])
+    expect(JSON.parse(existingStorage.getItem(WORKLOADS_STORAGE_KEY) ?? '[]')).toEqual([
+      legacyRecord,
+    ])
   })
 })

@@ -57,32 +57,32 @@ export const PROVIDER_META: Record<
   openai: {
     label: 'OpenAI',
     color: '#9b8cff',
-    exampleModel: 'GPT-4.1',
+    exampleModel: 'gpt-6.2-sol',
   },
   anthropic: {
     label: 'Anthropic',
     color: '#e5a46b',
-    exampleModel: 'Claude Sonnet 4',
+    exampleModel: 'claude-sonnet-5-5',
   },
   google: {
     label: 'Google Gemini',
     color: '#65c9a6',
-    exampleModel: 'Gemini 2.5 Flash',
+    exampleModel: 'gemini-3.5-flash-lite',
   },
   mistral: {
     label: 'Mistral',
     color: '#f472b6',
-    exampleModel: 'Mistral Large',
+    exampleModel: 'mistral-large-4-0',
   },
   deepseek: {
     label: 'DeepSeek',
     color: '#60a5fa',
-    exampleModel: 'DeepSeek Chat',
+    exampleModel: 'deepseek-flash',
   },
   together: {
     label: 'Hosted Open-Weight (Together AI)',
     color: '#34d399',
-    exampleModel: 'Llama 3.3 70B',
+    exampleModel: 'deepseek-ai/DeepSeek-V4.1-Flash',
   },
 }
 
