@@ -1,6 +1,31 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react'
-import { AlertCircle, X } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  X,
+} from 'lucide-react'
 import { MODEL_CATALOG } from '../data/modelCatalog'
+import {
+  MAX_INTAKE_DESCRIPTION_LENGTH,
+  MIN_INTAKE_DESCRIPTION_LENGTH,
+  WORKLOAD_FIELD_LABELS,
+  type WorkloadIntakeApiError,
+  type WorkloadIntakeApiSuccess,
+  type WorkloadIntakeReview,
+} from '../lib/workloadIntake'
+import {
+  toWorkloadFormValues,
+  validateWorkloadForm,
+  type WorkloadFieldErrors,
+  type WorkloadFieldName,
+  type WorkloadFormValues,
+} from '../lib/workloadValidation'
 import {
   PROVIDER_META,
   QUALITY_REQUIREMENTS,
@@ -10,14 +35,8 @@ import {
   WORKLOAD_PROVIDERS,
   type Workload,
   type WorkloadInput,
+  type WorkloadProvider,
 } from '../types/workload'
-import {
-  toWorkloadFormValues,
-  validateWorkloadForm,
-  type WorkloadFieldErrors,
-  type WorkloadFieldName,
-  type WorkloadFormValues,
-} from '../lib/workloadValidation'
 
 interface WorkloadModalProps {
   isOpen: boolean
@@ -25,6 +44,17 @@ interface WorkloadModalProps {
   onClose: () => void
   onSubmit: (input: WorkloadInput, existingId?: string) => void
 }
+
+const SAMPLE_PROMPTS = [
+  {
+    label: 'Support chatbot',
+    text: 'I operate a customer support chatbot with 100,000 requests per month, averaging 1,500 input tokens and 300 output tokens per request. It currently uses GPT-4.1.',
+  },
+  {
+    label: 'Partial batch pipeline',
+    text: 'Nightly document summarization pipeline on claude-sonnet-5-5 handling about 25,000 requests per month with 80% batch-eligible traffic.',
+  },
+] as const
 
 const inputBaseClass =
   'w-full rounded-lg border bg-[#0b0d12] px-3.5 py-2.5 text-sm text-[#f3f5f8] outline-none transition-colors placeholder:text-[#4b5563] focus-visible:border-[#b7f357] focus-visible:ring-1 focus-visible:ring-[#b7f357]/40'
@@ -38,20 +68,32 @@ export function WorkloadModal({
   const isEditing = Boolean(workloadToEdit)
   const titleId = useId()
   const datalistId = useId()
+  const nameInputRef = useRef<HTMLInputElement | null>(null)
+
   const [form, setForm] = useState<WorkloadFormValues>(() =>
     toWorkloadFormValues(workloadToEdit),
   )
   const [errors, setErrors] = useState<WorkloadFieldErrors>({})
 
+  const [aiExpanded, setAiExpanded] = useState(!isEditing)
+  const [aiDescription, setAiDescription] = useState('')
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiError, setAiError] = useState<string | null>(null)
+  const [aiReview, setAiReview] = useState<WorkloadIntakeReview | null>(null)
+
   const providerCatalogSuggestions = useMemo(() => {
+    const providerKey = form.provider as WorkloadProvider
+    if (!WORKLOAD_PROVIDERS.includes(providerKey)) {
+      return MODEL_CATALOG.filter((entry) => entry.lifecycleStatus === 'active')
+    }
     const matches = MODEL_CATALOG.filter(
       (entry) =>
-        entry.provider === form.provider &&
+        entry.provider === providerKey &&
         entry.lifecycleStatus === 'active',
     )
     return matches.length > 0
       ? matches
-      : MODEL_CATALOG.filter((entry) => entry.provider === form.provider)
+      : MODEL_CATALOG.filter((entry) => entry.provider === providerKey)
   }, [form.provider])
 
   useEffect(() => {
@@ -80,6 +122,80 @@ export function WorkloadModal({
     }
   }
 
+  const isFieldStillMissing = (field: WorkloadFieldName): boolean => {
+    if (!aiReview) return false
+    return aiReview.missingFields.includes(field) && form[field].trim() === ''
+  }
+
+  const handleExtractFromDescription = async () => {
+    const trimmed = aiDescription.trim()
+    if (trimmed.length < MIN_INTAKE_DESCRIPTION_LENGTH) {
+      setAiError(
+        `Please enter at least ${MIN_INTAKE_DESCRIPTION_LENGTH} characters describing your workload.`,
+      )
+      return
+    }
+    if (trimmed.length > MAX_INTAKE_DESCRIPTION_LENGTH) {
+      setAiError(
+        `Workload description must be ${MAX_INTAKE_DESCRIPTION_LENGTH} characters or fewer.`,
+      )
+      return
+    }
+
+    setAiLoading(true)
+    setAiError(null)
+
+    try {
+      const response = await fetch('/api/workloads/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: trimmed }),
+      })
+
+      let payload: WorkloadIntakeApiSuccess | WorkloadIntakeApiError | null = null
+      try {
+        payload = (await response.json()) as
+          | WorkloadIntakeApiSuccess
+          | WorkloadIntakeApiError
+      } catch {
+        payload = null
+      }
+
+      if (!response.ok || !payload || !payload.ok) {
+        const fallbackMessage =
+          payload && !payload.ok && payload.error
+            ? payload.error
+            : 'AI workload extraction is unavailable right now. Continue filling the manual form below.'
+        setAiError(fallbackMessage)
+        return
+      }
+
+      setAiReview(payload.review)
+      setForm(payload.review.draftValues)
+      setErrors({})
+    } catch {
+      setAiError(
+        'Could not reach the AI extraction service. Continue filling the manual form below.',
+      )
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  const handleResetToManual = () => {
+    setAiReview(null)
+    setAiError(null)
+    setForm(toWorkloadFormValues(null))
+    setErrors({})
+    nameInputRef.current?.focus()
+  }
+
+  const handleContinueManually = () => {
+    setAiError(null)
+    setAiExpanded(false)
+    nameInputRef.current?.focus()
+  }
+
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const result = validateWorkloadForm(form)
@@ -93,10 +209,25 @@ export function WorkloadModal({
   const selectedProviderMeta =
     PROVIDER_META[form.provider as keyof typeof PROVIDER_META] ?? PROVIDER_META.openai
 
-  const getFieldBorder = (field: WorkloadFieldName) =>
-    errors[field]
-      ? 'border-rose-500/70 focus-visible:border-rose-400 focus-visible:ring-rose-400/30'
-      : 'border-white/[0.1] hover:border-white/[0.18]'
+  const getFieldBorder = (field: WorkloadFieldName) => {
+    if (errors[field]) {
+      return 'border-rose-500/70 focus-visible:border-rose-400 focus-visible:ring-rose-400/30'
+    }
+    if (isFieldStillMissing(field)) {
+      return 'border-amber-400/50 hover:border-amber-400/75'
+    }
+    return 'border-white/[0.1] hover:border-white/[0.18]'
+  }
+
+  const remainingMissingFields = aiReview
+    ? aiReview.missingFields.filter((field) => form[field].trim() === '')
+    : []
+
+  const catalogMatchTone =
+    aiReview?.catalogMatch.status === 'matched_exact' ||
+    aiReview?.catalogMatch.status === 'matched_alias'
+      ? 'border-[#b7f357]/30 bg-[#b7f357]/[0.07] text-[#d9f99d]'
+      : 'border-amber-400/30 bg-amber-500/[0.08] text-amber-200'
 
   return (
     <div
@@ -105,8 +236,8 @@ export function WorkloadModal({
       aria-modal="true"
       aria-labelledby={titleId}
     >
-      <div className="my-auto w-full max-w-2xl rounded-xl border border-white/[0.1] bg-[#12151c] shadow-[0_24px_64px_rgba(0,0,0,0.65)]">
-        <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] px-6 py-5">
+      <div className="my-auto max-h-[calc(100vh-2rem)] w-full max-w-2xl overflow-y-auto rounded-xl border border-white/[0.1] bg-[#12151c] shadow-[0_24px_64px_rgba(0,0,0,0.65)]">
+        <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-white/[0.07] bg-[#12151c] px-6 py-5">
           <div>
             <h3
               id={titleId}
@@ -115,7 +246,9 @@ export function WorkloadModal({
               {isEditing ? 'Edit workload' : 'Add workload'}
             </h3>
             <p className="mt-1 text-sm text-[#9ca3af]">
-              Configure workload parameters and token footprint for deterministic cost analysis.
+              {isEditing
+                ? 'Configure workload parameters and token footprint for deterministic cost analysis.'
+                : 'Describe your workload in plain English or fill the structured parameters manually.'}
             </p>
           </div>
           <button
@@ -128,6 +261,186 @@ export function WorkloadModal({
           </button>
         </div>
 
+        {!isEditing && (
+          <div className="border-b border-white/[0.07] bg-[#0e1118] px-6 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles size={15} className="text-[#b7f357]" aria-hidden="true" />
+                <span className="text-xs font-semibold text-[#f3f5f8]">
+                  AI Workload Intake
+                </span>
+                <span className="text-xs text-[#6b7280]">
+                  · Review &amp; edit before saving
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiExpanded((prev) => !prev)}
+                aria-expanded={aiExpanded}
+                className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#171b24] px-2.5 py-1 text-xs font-medium text-[#d1d5db] transition-colors hover:border-white/[0.18] hover:text-white"
+              >
+                <span>{aiExpanded ? 'Hide AI intake' : 'Describe with AI'}</span>
+                {aiExpanded ? (
+                  <ChevronUp size={13} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={13} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+
+            {aiExpanded && (
+              <div className="mt-3 space-y-3">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="ai-workload-description"
+                      className="block text-xs font-medium text-[#d1d5db]"
+                    >
+                      Workload description (plain English)
+                    </label>
+                    <span className="font-mono text-[11px] tabular-nums text-[#6b7280]">
+                      {aiDescription.length}/{MAX_INTAKE_DESCRIPTION_LENGTH}
+                    </span>
+                  </div>
+                  <textarea
+                    id="ai-workload-description"
+                    rows={3}
+                    maxLength={MAX_INTAKE_DESCRIPTION_LENGTH}
+                    value={aiDescription}
+                    onChange={(e) => {
+                      setAiDescription(e.target.value)
+                      if (aiError) setAiError(null)
+                    }}
+                    placeholder="e.g. I operate a customer support chatbot with 100,000 requests per month, averaging 1,500 input tokens and 300 output tokens per request. It currently uses GPT-4.1."
+                    className={`${inputBaseClass} resize-y border-white/[0.1] leading-relaxed`}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[#6b7280]">Examples:</span>
+                    {SAMPLE_PROMPTS.map((sample) => (
+                      <button
+                        key={sample.label}
+                        type="button"
+                        onClick={() => {
+                          setAiDescription(sample.text)
+                          setAiError(null)
+                        }}
+                        className="rounded-md border border-white/[0.08] bg-[#171b24] px-2 py-1 text-[11px] text-[#d1d5db] transition-colors hover:border-white/[0.18] hover:text-white"
+                      >
+                        {sample.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleExtractFromDescription}
+                    disabled={aiLoading}
+                    className="inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-[#b7f357]/35 bg-[#b7f357]/12 px-3.5 py-1.5 text-xs font-semibold text-[#b7f357] transition-colors hover:bg-[#b7f357]/20 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {aiLoading ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                        <span>Extracting fields...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={14} aria-hidden="true" />
+                        <span>Extract fields</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {aiError && (
+                  <div
+                    role="alert"
+                    className="flex flex-col gap-2 rounded-lg border border-rose-500/30 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs text-rose-200 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle
+                        size={14}
+                        className="mt-0.5 shrink-0 text-rose-400"
+                        aria-hidden="true"
+                      />
+                      <span>{aiError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleContinueManually}
+                      className="shrink-0 self-start rounded-md border border-white/[0.14] bg-[#171b24] px-2.5 py-1 text-[11px] font-medium text-[#f3f5f8] transition-colors hover:border-white/[0.28] sm:self-center"
+                    >
+                      Continue manually
+                    </button>
+                  </div>
+                )}
+
+                {aiReview && (
+                  <div
+                    aria-live="polite"
+                    className="space-y-2.5 rounded-lg border border-white/[0.09] bg-[#12151c] p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {remainingMissingFields.length === 0 ? (
+                          <CheckCircle2
+                            size={15}
+                            className="text-[#b7f357]"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <AlertTriangle
+                            size={15}
+                            className="text-amber-300"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="text-xs font-semibold text-[#f3f5f8]">
+                          AI Draft Populated — Review &amp; Confirm Below
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleResetToManual}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#171b24] px-2 py-1 text-[11px] text-[#d1d5db] transition-colors hover:border-white/[0.2] hover:text-white"
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Reset form</span>
+                      </button>
+                    </div>
+
+                    <div className={`rounded-md border px-2.5 py-2 text-xs ${catalogMatchTone}`}>
+                      {aiReview.catalogMatch.message}
+                    </div>
+
+                    {remainingMissingFields.length > 0 && (
+                      <div className="text-xs text-amber-200">
+                        <span className="font-medium">
+                          Missing or unconfirmed ({remainingMissingFields.length}):
+                        </span>{' '}
+                        {remainingMissingFields
+                          .map((field) => WORKLOAD_FIELD_LABELS[field])
+                          .join(', ')}
+                      </div>
+                    )}
+
+                    {aiReview.uncertainties.length > 0 && (
+                      <ul className="list-disc space-y-1 pl-4 text-xs text-[#9ca3af]">
+                        {aiReview.uncertainties.map((note) => (
+                          <li key={note}>{note}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} noValidate className="divide-y divide-white/[0.06] px-6">
           {/* Section 1: Workload identity & model */}
           <div className="py-5">
@@ -138,11 +451,15 @@ export function WorkloadModal({
               <div className="sm:col-span-2">
                 <label
                   htmlFor="workload-name"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Workload name <span className="text-rose-400">*</span>
+                  <span>
+                    Workload name <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('name') && <MissingTag />}
                 </label>
                 <input
+                  ref={nameInputRef}
                   id="workload-name"
                   type="text"
                   autoFocus
@@ -161,9 +478,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-provider"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Provider <span className="text-rose-400">*</span>
+                  <span>
+                    Provider <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('provider') && <MissingTag />}
                 </label>
                 <select
                   id="workload-provider"
@@ -173,6 +493,9 @@ export function WorkloadModal({
                   aria-describedby={errors.provider ? 'workload-provider-error' : undefined}
                   className={`${inputBaseClass} ${getFieldBorder('provider')}`}
                 >
+                  {form.provider === '' && (
+                    <option value="">Select provider (required)</option>
+                  )}
                   {WORKLOAD_PROVIDERS.map((providerKey) => (
                     <option key={providerKey} value={providerKey}>
                       {PROVIDER_META[providerKey].label}
@@ -187,9 +510,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-model"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Current model <span className="text-rose-400">*</span>
+                  <span>
+                    Current model <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('currentModel') && <MissingTag />}
                 </label>
                 <input
                   id="workload-model"
@@ -225,9 +551,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-requests"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Monthly requests <span className="text-rose-400">*</span>
+                  <span>
+                    Monthly requests <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('monthlyRequests') && <MissingTag />}
                 </label>
                 <input
                   id="workload-requests"
@@ -249,9 +578,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-input-tokens"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Avg input tokens / req <span className="text-rose-400">*</span>
+                  <span>
+                    Avg input tokens / req <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('avgInputTokens') && <MissingTag />}
                 </label>
                 <input
                   id="workload-input-tokens"
@@ -275,9 +607,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-output-tokens"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Avg output tokens / req <span className="text-rose-400">*</span>
+                  <span>
+                    Avg output tokens / req <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('avgOutputTokens') && <MissingTag />}
                 </label>
                 <input
                   id="workload-output-tokens"
@@ -309,9 +644,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-task-type"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Task type <span className="text-rose-400">*</span>
+                  <span>
+                    Task type <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('taskType') && <MissingTag />}
                 </label>
                 <select
                   id="workload-task-type"
@@ -321,6 +659,9 @@ export function WorkloadModal({
                   aria-describedby={errors.taskType ? 'workload-task-type-error' : undefined}
                   className={`${inputBaseClass} ${getFieldBorder('taskType')}`}
                 >
+                  {form.taskType === '' && (
+                    <option value="">Select task type (required)</option>
+                  )}
                   {TASK_TYPES.map((taskKey) => (
                     <option key={taskKey} value={taskKey}>
                       {TASK_TYPE_LABELS[taskKey]}
@@ -335,9 +676,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-quality"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Quality requirement <span className="text-rose-400">*</span>
+                  <span>
+                    Quality requirement <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('qualityRequirement') && <MissingTag />}
                 </label>
                 <select
                   id="workload-quality"
@@ -347,6 +691,9 @@ export function WorkloadModal({
                   aria-describedby={errors.qualityRequirement ? 'workload-quality-error' : undefined}
                   className={`${inputBaseClass} ${getFieldBorder('qualityRequirement')}`}
                 >
+                  {form.qualityRequirement === '' && (
+                    <option value="">Select quality tier (required)</option>
+                  )}
                   {QUALITY_REQUIREMENTS.map((tier) => (
                     <option key={tier} value={tier}>
                       {QUALITY_REQUIREMENT_LABELS[tier]}
@@ -361,9 +708,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-cache-share"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Cacheable prefix share (%) <span className="text-rose-400">*</span>
+                  <span>
+                    Cacheable prefix share (%) <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('cacheablePrefixShare') && <MissingTag />}
                 </label>
                 <input
                   id="workload-cache-share"
@@ -388,9 +738,12 @@ export function WorkloadModal({
               <div>
                 <label
                   htmlFor="workload-batch-share"
-                  className="mb-1.5 block text-xs font-medium text-[#d1d5db]"
+                  className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-[#d1d5db]"
                 >
-                  Batch-eligible share (%) <span className="text-rose-400">*</span>
+                  <span>
+                    Batch-eligible share (%) <span className="text-rose-400">*</span>
+                  </span>
+                  {isFieldStillMissing('batchEligibleShare') && <MissingTag />}
                 </label>
                 <input
                   id="workload-batch-share"
@@ -416,7 +769,7 @@ export function WorkloadModal({
 
           <div className="flex flex-wrap items-center justify-between gap-3 py-5">
             <p className="text-xs text-[#6b7280]">
-              Saved locally in browser storage with automatic Zod validation.
+              Saved locally in browser storage only after you confirm and submit.
             </p>
             <div className="flex items-center gap-3">
               <button
@@ -437,6 +790,14 @@ export function WorkloadModal({
         </form>
       </div>
     </div>
+  )
+}
+
+function MissingTag() {
+  return (
+    <span className="rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-200">
+      Missing
+    </span>
   )
 }
 

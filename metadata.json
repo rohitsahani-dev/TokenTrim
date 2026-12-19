@@ -1,0 +1,8 @@
+{
+  "name": "TokenTrim",
+  "description": "Free LLM Cost Optimizer by Meterline with deterministic workload cost calculations, model catalog comparisons, and AI-assisted plain-English workload intake.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
