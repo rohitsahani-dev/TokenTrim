@@ -76,6 +76,8 @@ export interface IpRateLimiterOptions {
   windowMs?: number
   now?: () => number
   keyExtractor?: (req: Request) => string
+  errorCode?: string
+  buildErrorMessage?: (retryAfterSeconds: number, maxRequests: number) => string
 }
 
 export function createIpRateLimiter(
@@ -84,6 +86,11 @@ export function createIpRateLimiter(
   const maxRequests = options.maxRequests ?? DEFAULT_RATE_LIMIT_MAX_REQUESTS
   const windowMs = options.windowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS
   const now = options.now ?? (() => Date.now())
+  const errorCode = options.errorCode ?? 'AI_RATE_LIMITED'
+  const buildErrorMessage =
+    options.buildErrorMessage ??
+    ((retryAfterSeconds: number, limit: number) =>
+      `Rate limit exceeded (max ${limit} extraction requests per minute). Retry in ${retryAfterSeconds}s or continue with manual workload entry.`)
   const keyExtractor =
     options.keyExtractor ??
     ((req: Request) => {
@@ -130,12 +137,12 @@ export function createIpRateLimiter(
         String(Math.ceil((oldestActive + windowMs) / 1000)),
       )
 
-      const payload: WorkloadIntakeApiError = {
+      const payload = {
         ok: false,
-        code: 'AI_RATE_LIMITED',
-        error: `Rate limit exceeded (max ${maxRequests} extraction requests per minute). Retry in ${retryAfterSeconds}s or continue with manual workload entry.`,
-      }
-      res.status(429).json(payload)
+        code: errorCode,
+        error: buildErrorMessage(retryAfterSeconds, maxRequests),
+      } satisfies { ok: false; code: string; error: string }
+      res.status(429).json(payload as WorkloadIntakeApiError)
       return
     }
 

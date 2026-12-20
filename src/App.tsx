@@ -12,6 +12,7 @@ import {
   Gauge,
   Layers,
   LayoutDashboard,
+  Link2,
   Menu,
   Pencil,
   Plus,
@@ -20,6 +21,7 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   TrendingDown,
   Wallet,
@@ -35,13 +37,20 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { ParticleBarChart } from './components/ParticleBarChart'
+import { PARTICLE_SERIES_COLORS } from './components/particleChartLayout'
+import { ParticleSpendChart } from './components/ParticleSpendChart'
+import { usePrefersReducedMotion } from './components/usePrefersReducedMotion'
 import { WorkloadModal } from './components/WorkloadModal'
 import { WorkloadsTable } from './components/WorkloadsTable'
+import { AccountSecurityView } from './components/views/AccountSecurityView'
 import { ApiGatewaysView } from './components/views/ApiGatewaysView'
 import { AuditReportView } from './components/views/AuditReportView'
 import { CostSimulatorView } from './components/views/CostSimulatorView'
 import { ModelCatalogView } from './components/views/ModelCatalogView'
 import { OptimizationView } from './components/views/OptimizationView'
+import { ProviderConnectionsView } from './components/views/ProviderConnectionsView'
+import { PublicReportView } from './components/views/PublicReportView'
 import { ReportsView } from './components/views/ReportsView'
 import { SettingsView } from './components/views/SettingsView'
 import { TokenInspectorView } from './components/views/TokenInspectorView'
@@ -91,7 +100,7 @@ import {
   type WorkloadProvider,
 } from './types/workload'
 
-type OverviewChartMode = 'cost_comparison' | 'configured_tokens'
+type OverviewChartMode = 'cost_comparison' | 'particle_bars' | 'configured_tokens'
 type SnapshotFilter = 'all' | 'cache_ready' | 'batch_ready'
 
 interface NavGroup {
@@ -120,7 +129,9 @@ const navigationGroups: NavGroup[] = [
   {
     heading: 'Management',
     items: [
+      { label: 'Provider Connections', icon: Link2 },
       { label: 'API Gateways', icon: Server },
+      { label: 'Account & Security', icon: ShieldCheck },
       { label: 'Settings', icon: Settings },
     ],
   },
@@ -172,7 +183,16 @@ function NodeDiagramGraphic() {
   )
 }
 
+function readPublicReportIdFromLocation(): string | null {
+  if (typeof window === 'undefined') return null
+  const match = window.location.pathname.match(/^\/r\/([^/]+)\/?$/)
+  return match?.[1] ? decodeURIComponent(match[1]) : null
+}
+
 function App() {
+  const [publicReportId, setPublicReportId] = useState<string | null>(() =>
+    readPublicReportIdFromLocation(),
+  )
   const [activePage, setActivePage] = useState<PageId>('Overview')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
@@ -197,7 +217,9 @@ function App() {
   const [providerFilter, setProviderFilter] = useState<WorkloadProvider | 'all'>('all')
   const [taskFilter, setTaskFilter] = useState<TaskType | 'all'>('all')
   const [chartMode, setChartMode] = useState<OverviewChartMode>('cost_comparison')
+  const [tokenChartStyle, setTokenChartStyle] = useState<'particle' | 'standard'>('particle')
   const [snapshotFilter, setSnapshotFilter] = useState<SnapshotFilter>('all')
+  const prefersReducedMotion = usePrefersReducedMotion()
 
   const globalSearchRef = useRef<HTMLInputElement | null>(null)
 
@@ -213,6 +235,14 @@ function App() {
   }, [])
 
   useEffect(() => {
+    const handlePopState = () => {
+      setPublicReportId(readPublicReportIdFromLocation())
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
+  useEffect(() => {
     if (!mobileNavOpen) return
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -222,6 +252,20 @@ function App() {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [mobileNavOpen])
+
+  const openPublicReportRoute = (reportId: string) => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', `/r/${encodeURIComponent(reportId)}`)
+    }
+    setPublicReportId(reportId)
+  }
+
+  const returnToWorkspaceFromPublicReport = () => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/')
+    }
+    setPublicReportId(null)
+  }
 
   const openCreateModal = () => {
     setEditingWorkload(null)
@@ -611,6 +655,15 @@ function App() {
     </div>
   )
 
+  if (publicReportId) {
+    return (
+      <PublicReportView
+        reportId={publicReportId}
+        onOpenWorkspace={returnToWorkspaceFromPublicReport}
+      />
+    )
+  }
+
   return (
     <div className="min-h-screen bg-[#0b0d12] text-[#f3f5f8]">
       <div className="flex min-h-screen">
@@ -769,6 +822,7 @@ function App() {
                   setActiveAuditReport(report)
                   setActivePage('Audit Report')
                 }}
+                onOpenPublicReport={openPublicReportRoute}
                 onNavigate={handleSelectPage}
               />
             ) : activePage === 'Audit Report' && activeAuditReport ? (
@@ -776,6 +830,7 @@ function App() {
                 report={activeAuditReport}
                 portfolio={activeAuditReport.portfolioSnapshot ?? portfolio}
                 onBackToReports={() => setActivePage('Reports')}
+                onOpenPublicReport={openPublicReportRoute}
                 onNavigate={handleSelectPage}
               />
             ) : activePage === 'Cost Simulator' ? (
@@ -788,10 +843,15 @@ function App() {
               />
             ) : activePage === 'Token Inspector' ? (
               <TokenInspectorView workloads={workloads} portfolio={portfolio} />
+            ) : activePage === 'Provider Connections' ? (
+              <ProviderConnectionsView onNavigate={handleSelectPage} />
+            ) : activePage === 'Account & Security' ? (
+              <AccountSecurityView />
             ) : activePage === 'API Gateways' ? (
               <ApiGatewaysView
                 workloads={workloads}
                 onInspectProvider={handleInspectProvider}
+                onOpenConnections={() => handleSelectPage('Provider Connections')}
               />
             ) : activePage === 'Settings' ? (
               <SettingsView
@@ -987,6 +1047,14 @@ function App() {
                     <span>{numberFormatter.format(totalMonthlyRequests)} requests/mo</span>
                     <span aria-hidden="true">·</span>
                     <span>{activeProviders.length} active providers</span>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPage('Provider Connections')}
+                      className="text-[#8b7cf6] underline-offset-2 hover:underline"
+                    >
+                      Estimated locally · Connect provider APIs for actual spend
+                    </button>
                   </div>
                 </section>
 
@@ -1050,21 +1118,21 @@ function App() {
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
                       <h2 className="font-display text-base font-semibold tracking-tight text-[#f3f5f8]">
-                        {chartMode === 'cost_comparison'
-                          ? 'Current vs. Optimized Spending'
-                          : 'Configured Monthly Token Footprint'}
+                        {chartMode === 'configured_tokens'
+                          ? 'Configured Monthly Token Footprint'
+                          : 'Current vs. Optimized Spending'}
                       </h2>
                       <p className="mt-0.5 text-xs text-[#9ca3af]">
-                        {chartMode === 'cost_comparison'
-                          ? 'Verified monthly USD baseline vs. optimized cost across catalog-resolved workloads'
-                          : 'Exact monthly input and output tokens (in millions) computed from your workloads'}
+                        {chartMode === 'configured_tokens'
+                          ? 'Exact monthly input and output tokens (in millions) computed from your workloads'
+                          : 'Verified monthly USD baseline vs. optimized cost across catalog-resolved workloads'}
                       </p>
                     </div>
 
                     <div
                       role="tablist"
                       aria-label="Chart view mode"
-                      className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0d12] p-1"
+                      className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0d12] p-1"
                     >
                       <button
                         type="button"
@@ -1082,6 +1150,19 @@ function App() {
                       <button
                         type="button"
                         role="tab"
+                        aria-selected={chartMode === 'particle_bars'}
+                        onClick={() => setChartMode('particle_bars')}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          chartMode === 'particle_bars'
+                            ? 'bg-[#171b24] text-[#b7f357]'
+                            : 'text-[#6b7280] hover:text-[#d1d5db]'
+                        }`}
+                      >
+                        Particle Bars
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
                         aria-selected={chartMode === 'configured_tokens'}
                         onClick={() => setChartMode('configured_tokens')}
                         className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -1095,7 +1176,8 @@ function App() {
                     </div>
                   </div>
 
-                  {chartMode === 'cost_comparison' && portfolioSummary.unresolvedCount > 0 && (
+                  {(chartMode === 'cost_comparison' || chartMode === 'particle_bars') &&
+                    portfolioSummary.unresolvedCount > 0 && (
                     <div className="mt-4 flex flex-col justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-500/[0.05] px-3.5 py-2.5 text-xs text-amber-200 sm:flex-row sm:items-center">
                       <span className="flex items-center gap-2">
                         <AlertTriangle
@@ -1120,7 +1202,12 @@ function App() {
                     </div>
                   )}
 
-                  {chartMode === 'cost_comparison' ? (
+                  {chartMode === 'particle_bars' ? (
+                    <ParticleSpendChart
+                      data={overviewCostChartData}
+                      onInspectWorkloads={() => handleSelectPage('Workloads')}
+                    />
+                  ) : chartMode === 'cost_comparison' ? (
                     overviewCostChartData.length === 0 ? (
                       <div className="mt-6 flex h-[264px] flex-col items-center justify-center rounded-lg border border-dashed border-white/[0.1] bg-[#0b0d12]/50 px-4 text-center">
                         <p className="text-sm font-medium text-[#f3f5f8]">
@@ -1145,6 +1232,7 @@ function App() {
                       <div className="mt-6 h-[264px] w-full min-w-0">
                         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                           <BarChart
+                            key={`cost-usd-${overviewCostChartData.length}-${chartMode}`}
                             data={overviewCostChartData}
                             margin={{ top: 8, right: 8, left: -6, bottom: 4 }}
                           >
@@ -1166,6 +1254,7 @@ function App() {
                               tickFormatter={(value) => `$${value}`}
                             />
                             <Tooltip
+                              cursor={{ fill: 'rgba(255, 255, 255, 0.04)' }}
                               contentStyle={{
                                 backgroundColor: '#12151c',
                                 border: '1px solid rgba(255,255,255,0.12)',
@@ -1187,6 +1276,16 @@ function App() {
                               fill="#8b7cf6"
                               radius={[4, 4, 0, 0]}
                               maxBarSize={44}
+                              isAnimationActive={!prefersReducedMotion}
+                              animationBegin={0}
+                              animationDuration={720}
+                              animationEasing="ease-out"
+                              activeBar={{
+                                fill: '#9f92fa',
+                                stroke: '#f3f5f8',
+                                strokeOpacity: 0.35,
+                                strokeWidth: 1,
+                              }}
                             />
                             <Bar
                               dataKey="optimizedUsd"
@@ -1194,6 +1293,16 @@ function App() {
                               fill="#b7f357"
                               radius={[4, 4, 0, 0]}
                               maxBarSize={44}
+                              isAnimationActive={!prefersReducedMotion}
+                              animationBegin={140}
+                              animationDuration={720}
+                              animationEasing="ease-out"
+                              activeBar={{
+                                fill: '#c8f878',
+                                stroke: '#f3f5f8',
+                                strokeOpacity: 0.35,
+                                strokeWidth: 1,
+                              }}
                             />
                           </BarChart>
                         </ResponsiveContainer>
@@ -1209,58 +1318,165 @@ function App() {
                       </p>
                     </div>
                   ) : (
-                    <div className="mt-6 h-[264px] w-full min-w-0">
-                      <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                        <BarChart
-                          data={configuredTokenChartData}
-                          margin={{ top: 8, right: 8, left: -12, bottom: 4 }}
+                    <div className="mt-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <div
+                          role="group"
+                          aria-label="Token volume bar renderer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0d12] p-1"
                         >
-                          <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
-                          <XAxis
-                            dataKey="name"
-                            interval={0}
-                            minTickGap={2}
-                            stroke="#4b5563"
-                            tickLine={false}
-                            axisLine={false}
-                            tick={{ fill: '#9ca3af', fontSize: 10 }}
-                          />
-                          <YAxis
-                            stroke="#4b5563"
-                            tickLine={false}
-                            axisLine={false}
-                            tick={{ fill: '#6b7280', fontSize: 11 }}
-                            tickFormatter={(value) => `${value}M`}
-                          />
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: '#12151c',
-                              border: '1px solid rgba(255,255,255,0.12)',
-                              borderRadius: '8px',
-                              color: '#f3f5f8',
-                              fontSize: '12px',
-                            }}
-                            labelFormatter={(_, payload) =>
-                              payload?.[0]?.payload?.fullName ?? ''
-                            }
-                            formatter={(value) => [`${value}M tokens / mo`, '']}
-                          />
-                          <Bar
-                            dataKey="inputMillions"
-                            name="Monthly input tokens"
-                            fill="#8b7cf6"
-                            radius={[4, 4, 0, 0]}
-                            maxBarSize={48}
-                          />
-                          <Bar
-                            dataKey="outputMillions"
-                            name="Monthly output tokens"
-                            fill="#b7f357"
-                            radius={[4, 4, 0, 0]}
-                            maxBarSize={48}
-                          />
-                        </BarChart>
-                      </ResponsiveContainer>
+                          <button
+                            type="button"
+                            aria-pressed={tokenChartStyle === 'particle'}
+                            onClick={() => setTokenChartStyle('particle')}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              tokenChartStyle === 'particle'
+                                ? 'bg-[#171b24] text-[#b7f357]'
+                                : 'text-[#6b7280] hover:text-[#d1d5db]'
+                            }`}
+                          >
+                            Particle Bars
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={tokenChartStyle === 'standard'}
+                            onClick={() => setTokenChartStyle('standard')}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              tokenChartStyle === 'standard'
+                                ? 'bg-[#171b24] text-[#f3f5f8]'
+                                : 'text-[#6b7280] hover:text-[#d1d5db]'
+                            }`}
+                          >
+                            Standard Bars
+                          </button>
+                        </div>
+                      </div>
+
+                      {tokenChartStyle === 'particle' ? (
+                        <ParticleBarChart
+                          data={configuredTokenChartData.map((d) => ({
+                            name: d.name,
+                            fullName: d.fullName,
+                            values: {
+                              inputMillions: d.inputMillions,
+                              outputMillions: d.outputMillions,
+                            },
+                            subtitle: `${d.inputMillions.toFixed(2)}M in · ${d.outputMillions.toFixed(2)}M out`,
+                          }))}
+                          series={[
+                            {
+                              key: 'inputMillions',
+                              label: 'Input tokens',
+                              ...PARTICLE_SERIES_COLORS.violet,
+                            },
+                            {
+                              key: 'outputMillions',
+                              label: 'Output tokens',
+                              ...PARTICLE_SERIES_COLORS.lime,
+                            },
+                          ]}
+                          variant="grouped"
+                          heightPx={256}
+                          ariaLabel={`Animated particle bar chart comparing monthly input and output token volume in millions across ${configuredTokenChartData.length} workloads`}
+                          caption="Configured monthly input and output token volume particle bar chart."
+                          formatValue={(v) => `${v.toFixed(2)}M`}
+                          formatTick={(v) => `${Number(v.toFixed(2))}M`}
+                          valueSuffix=" /mo"
+                          selectorGroupAriaLabel="Select workload token bar to inspect"
+                          renderReadoutSummary={(item) => {
+                            const total =
+                              (item.values.inputMillions ?? 0) +
+                              (item.values.outputMillions ?? 0)
+                            return `Total: ${total.toFixed(2)}M tokens/mo`
+                          }}
+                          renderCardRight={(item) => {
+                            const total =
+                              (item.values.inputMillions ?? 0) +
+                              (item.values.outputMillions ?? 0)
+                            return (
+                              <span className="shrink-0 font-mono text-[11px] font-semibold text-[#e5e7eb] tabular-nums">
+                                {total.toFixed(2)}M
+                              </span>
+                            )
+                          }}
+                        />
+                      ) : (
+                        <div className="h-[264px] w-full min-w-0 pt-2">
+                          <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                            <BarChart
+                              key={`token-standard-${configuredTokenChartData.length}-${tokenChartStyle}`}
+                              data={configuredTokenChartData}
+                              margin={{ top: 8, right: 8, left: -12, bottom: 4 }}
+                            >
+                              <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
+                              <XAxis
+                                dataKey="name"
+                                interval={0}
+                                minTickGap={2}
+                                stroke="#4b5563"
+                                tickLine={false}
+                                axisLine={false}
+                                tick={{ fill: '#9ca3af', fontSize: 10 }}
+                              />
+                              <YAxis
+                                stroke="#4b5563"
+                                tickLine={false}
+                                axisLine={false}
+                                tick={{ fill: '#6b7280', fontSize: 11 }}
+                                tickFormatter={(value) => `${value}M`}
+                              />
+                              <Tooltip
+                                cursor={{ fill: 'rgba(255, 255, 255, 0.04)' }}
+                                contentStyle={{
+                                  backgroundColor: '#12151c',
+                                  border: '1px solid rgba(255,255,255,0.12)',
+                                  borderRadius: '8px',
+                                  color: '#f3f5f8',
+                                  fontSize: '12px',
+                                }}
+                                labelFormatter={(_, payload) =>
+                                  payload?.[0]?.payload?.fullName ?? ''
+                                }
+                                formatter={(value) => [`${value}M tokens / mo`, '']}
+                              />
+                              <Bar
+                                dataKey="inputMillions"
+                                name="Monthly input tokens"
+                                fill="#8b7cf6"
+                                radius={[4, 4, 0, 0]}
+                                maxBarSize={48}
+                                isAnimationActive={!prefersReducedMotion}
+                                animationBegin={0}
+                                animationDuration={720}
+                                animationEasing="ease-out"
+                                activeBar={{
+                                  fill: '#9f92fa',
+                                  stroke: '#f3f5f8',
+                                  strokeOpacity: 0.35,
+                                  strokeWidth: 1,
+                                }}
+                              />
+                              <Bar
+                                dataKey="outputMillions"
+                                name="Monthly output tokens"
+                                fill="#b7f357"
+                                radius={[4, 4, 0, 0]}
+                                maxBarSize={48}
+                                isAnimationActive={!prefersReducedMotion}
+                                animationBegin={140}
+                                animationDuration={720}
+                                animationEasing="ease-out"
+                                activeBar={{
+                                  fill: '#c8f878',
+                                  stroke: '#f3f5f8',
+                                  strokeOpacity: 0.35,
+                                  strokeWidth: 1,
+                                }}
+                              />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1268,15 +1484,15 @@ function App() {
                     <div className="flex flex-wrap items-center gap-5">
                       <span className="flex items-center gap-2">
                         <span className="h-2 w-2 rounded-xs bg-[#8b7cf6]" aria-hidden="true" />
-                        {chartMode === 'cost_comparison'
-                          ? 'Current baseline ($/mo)'
-                          : 'Input tokens (M/mo)'}
+                        {chartMode === 'configured_tokens'
+                          ? 'Input tokens (M/mo)'
+                          : 'Current baseline ($/mo)'}
                       </span>
                       <span className="flex items-center gap-2">
                         <span className="h-2 w-2 rounded-xs bg-[#b7f357]" aria-hidden="true" />
-                        {chartMode === 'cost_comparison'
-                          ? 'Optimized ($/mo)'
-                          : 'Output tokens (M/mo)'}
+                        {chartMode === 'configured_tokens'
+                          ? 'Output tokens (M/mo)'
+                          : 'Optimized ($/mo)'}
                       </span>
                     </div>
                     <button

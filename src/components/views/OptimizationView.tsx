@@ -24,6 +24,9 @@ import {
   sumLeverSavings,
   summarizePortfolioDisplay,
 } from './sharedHelpers'
+import { LeadCaptureCard } from '../LeadCaptureCard'
+import { ParticleBarChart } from '../ParticleBarChart'
+import { PARTICLE_SERIES_COLORS } from '../particleChartLayout'
 import { KpiCard, ProviderBadge } from './sharedMetrics'
 
 interface OptimizationViewProps {
@@ -236,10 +239,6 @@ export function OptimizationView({
 
   const spotlightBase = activeAssessment?.unoptimizedBaselineMonthlyUsd ?? null
   const spotlightCand = cheapestCandidate?.projectedBaselineMonthlyUsd ?? null
-  const spotlightBarPct =
-    spotlightBase && spotlightCand !== null && spotlightBase > 0
-      ? Math.max(8, Math.min(100, Math.round((spotlightCand / spotlightBase) * 100)))
-      : 0
 
   return (
     <div className="space-y-6">
@@ -343,7 +342,7 @@ export function OptimizationView({
       {/* Main Split: Left Opportunities + Right Model Comparison */}
       <section className="grid gap-5 xl:grid-cols-[1.3fr_1fr]">
         {/* Left: Optimization Opportunities */}
-        <div className="rounded-xl border border-white/[0.08] bg-[#12151c]">
+        <div className="min-w-0 rounded-xl border border-white/[0.08] bg-[#12151c]">
           <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
             <h2 className="font-display text-sm font-semibold text-[#f3f5f8]">
               Optimization Opportunities
@@ -390,7 +389,7 @@ export function OptimizationView({
         </div>
 
         {/* Right: Cost-Only Comparison Card matching Reference 6 */}
-        <div className="flex flex-col rounded-xl border border-white/[0.08] bg-[#12151c] p-5">
+        <div className="flex min-w-0 flex-col rounded-xl border border-white/[0.08] bg-[#12151c] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-sm font-semibold text-[#f3f5f8]">
               Cost-Only Comparison
@@ -476,19 +475,47 @@ export function OptimizationView({
               </div>
 
               {spotlightBase !== null && spotlightCand !== null && (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="flex items-center justify-between text-[11px] font-mono text-[#9ca3af] tabular-nums">
                     <span>Current: {formatUsd(spotlightBase, 2)}/mo</span>
                     <span className="text-[#b7f357]">
                       Candidate: {formatUsd(spotlightCand, 2)}/mo
                     </span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-white/[0.06]">
-                    <div
-                      className="h-full rounded-full bg-[#b7f357] transition-all"
-                      style={{ width: `${spotlightBarPct}%` }}
-                    />
-                  </div>
+                  <ParticleBarChart
+                    data={[
+                      {
+                        name: 'Current',
+                        fullName: activeAssessment.currentModelInput,
+                        values: { currentUsd: spotlightBase },
+                      },
+                      {
+                        name: 'Candidate',
+                        fullName: cheapestCandidate?.displayName ?? 'Lowest-Cost Candidate',
+                        values: { candidateUsd: spotlightCand },
+                      },
+                    ]}
+                    series={[
+                      {
+                        key: 'currentUsd',
+                        label: 'Current',
+                        ...PARTICLE_SERIES_COLORS.violet,
+                      },
+                      {
+                        key: 'candidateUsd',
+                        label: 'Candidate',
+                        ...PARTICLE_SERIES_COLORS.lime,
+                      },
+                    ]}
+                    variant="horizontal"
+                    heightPx={88}
+                    showReadout={false}
+                    showSelectorCards={false}
+                    ariaLabel={`Cost comparison particle bars for ${activeAssessment.workloadName}: Current ${formatUsd(spotlightBase, 2)} per month, Candidate ${formatUsd(spotlightCand, 2)} per month`}
+                    caption="Current baseline versus lowest-cost model candidate monthly cost."
+                    formatValue={(v) => formatUsd(v, 2)}
+                    valueSuffix="/mo"
+                  />
                 </div>
               )}
 
@@ -635,6 +662,8 @@ export function OptimizationView({
           </div>
         )}
       </section>
+
+      <LeadCaptureCard />
     </div>
   )
 }

@@ -8,6 +8,8 @@ export type PageId =
   | 'Cost Simulator'
   | 'Token Inspector'
   | 'API Gateways'
+  | 'Provider Connections'
+  | 'Account & Security'
   | 'Settings'
 
 export interface WorkspacePreferences {

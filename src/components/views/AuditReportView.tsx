@@ -1,4 +1,5 @@
-import { ArrowLeft, Cpu, Database, Download, GitBranch, Layers, TrendingDown, Wallet } from 'lucide-react'
+import { useState } from 'react'
+import { ArrowLeft, Check, Copy, Cpu, Database, Download, ExternalLink, GitBranch, Layers, Share2, TrendingDown, Wallet } from 'lucide-react'
 import {
   Area,
   AreaChart,
@@ -8,6 +9,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { buildPublicReportPayloadFromPortfolio } from '../../lib/leadAndReportSchemas'
+import { createShareablePublicReport } from '../../lib/publicApi'
 import type { PortfolioCostSummary } from '../../types/costEngine'
 import type { PageId } from '../../types/navigation'
 import type { ReportRecord } from './reportsHelpers'
@@ -23,6 +26,7 @@ interface AuditReportViewProps {
   report: ReportRecord
   portfolio: PortfolioCostSummary
   onBackToReports: () => void
+  onOpenPublicReport: (reportId: string) => void
   onNavigate: (page: PageId) => void
 }
 
@@ -30,8 +34,13 @@ export function AuditReportView({
   report,
   portfolio,
   onBackToReports,
+  onOpenPublicReport,
   onNavigate,
 }: AuditReportViewProps) {
+  const [sharing, setSharing] = useState(false)
+  const [shareError, setShareError] = useState<string | null>(null)
+  const [sharedLink, setSharedLink] = useState<{ reportId: string; sharePath: string } | null>(null)
+  const [copiedUrl, setCopiedUrl] = useState(false)
   const baseUsd = report.currentSpendUsd
   const optUsd = report.optimizedSpendUsd
   const savingsUsd = report.savingsUsd
@@ -124,6 +133,19 @@ export function AuditReportView({
     URL.revokeObjectURL(url)
   }
 
+  const handleShare = async () => {
+    setShareError(null)
+    setSharing(true)
+    const payload = buildPublicReportPayloadFromPortfolio(portfolio, report.name)
+    const res = await createShareablePublicReport(payload)
+    setSharing(false)
+    if (!res.ok) {
+      setShareError(res.error)
+      return
+    }
+    setSharedLink({ reportId: res.reportId, sharePath: res.sharePath })
+  }
+
   return (
     <div className="mx-auto max-w-[1160px] space-y-6">
       {/* Top Action Strip matching Reference 4 */}
@@ -138,6 +160,15 @@ export function AuditReportView({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={sharing}
+            onClick={handleShare}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#12151c] px-3 py-1.5 text-xs font-medium text-[#e5e7eb] hover:text-white disabled:opacity-60"
+          >
+            <Share2 size={13} aria-hidden="true" />
+            <span>{sharing ? 'Publishing…' : 'Share Public Link'}</span>
+          </button>
           <button
             type="button"
             onClick={handleExportJson}
@@ -155,6 +186,49 @@ export function AuditReportView({
           </button>
         </div>
       </div>
+
+      {shareError && (
+        <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          {shareError}
+        </div>
+      )}
+
+      {sharedLink && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#b7f357]/30 bg-[#12151c] px-4 py-3 text-xs">
+          <code className="truncate font-mono text-[#b7f357]">
+            {typeof window !== 'undefined'
+              ? `${window.location.origin}${sharedLink.sharePath}`
+              : sharedLink.sharePath}
+          </code>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                if (typeof window === 'undefined') return
+                try {
+                  await navigator.clipboard.writeText(`${window.location.origin}${sharedLink.sharePath}`)
+                  setCopiedUrl(true)
+                  window.setTimeout(() => setCopiedUrl(false), 1500)
+                } catch {
+                  setCopiedUrl(false)
+                }
+              }}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-white/[0.1] bg-[#171b24] px-3 py-1 text-xs font-medium text-[#e5e7eb]"
+            >
+              {copiedUrl ? <Check size={12} className="text-[#b7f357]" /> : <Copy size={12} />}
+              <span>{copiedUrl ? 'Copied' : 'Copy link'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenPublicReport(sharedLink.reportId)}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#b7f357] px-3 py-1 text-xs font-semibold text-[#0b0e11]"
+            >
+              <ExternalLink size={12} />
+              <span>View public page</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Centered Editorial Hero matching Reference 4 */}
       <section className="space-y-3 py-2 text-center">

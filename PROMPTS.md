@@ -11,8 +11,8 @@ This document defines the server-side prompt, structured output schema, validati
 - **Persistence:** `store: false` (single-turn stateless extraction; user prompts are not retained server-side)
 - **Generation Bounds:** `automatic_continuation: false`, `generation_config: { thinking_level: "low", max_output_tokens: 4096 }` (caps single-request output/reasoning spend and prevents multi-hop input re-prefill billing; supports conservative `$0.05` upfront budget reservations covering `$0.046632` worst-case uncached input + output)
 - **Output Format:** `response_format: { type: "text", mime_type: "application/json", schema: WORKLOAD_EXTRACTION_RESPONSE_SCHEMA }`
-- **Abuse & Budget Controls:** `server/abuseProtection.ts` (`15 req/min/IP` on `POST /api/workloads/extract` with `Retry-After`, plus a `$5.00/day` UTC reservation-and-settlement guard using documented `gemini-helium` rates; per-instance in memory—see [`README.md`](./README.md) for multi-instance production recommendations)
-- **Source of truth:** `src/lib/workloadIntake.ts`, `server/workloadExtractHandler.ts`, and `server/abuseProtection.ts`
+- **Abuse & Budget Controls:** `server/abuseProtection.ts` + `server/persistentGuards.ts` (`15 req/min/IP` on `POST /api/workloads/extract` with `Retry-After`, plus an `AI_DAILY_BUDGET_USD` daily UTC reservation-and-settlement guard defaulting to `$5.00/day` using documented `gemini-helium` rates; backed by atomic PostgreSQL RPCs when Supabase is configured, failing closed with `503 AI_BUDGET_UNAVAILABLE` in production or on RPC error, with process-local fallback strictly in non-production dev/test without Supabase).
+- **Source of truth:** `src/lib/workloadIntake.ts`, `server/workloadExtractHandler.ts`, `server/abuseProtection.ts`, and `server/persistentGuards.ts`
 
 ---
 
@@ -88,7 +88,8 @@ The model returns JSON with nullable/optional workload attributes plus `missingF
 |---|---|---|---|
 | Short / oversized / invalid JSON body | `400` / `413` | `INVALID_INPUT` | Inline validation message; manual form remains active |
 | Missing `GEMINI_API_KEY` on server | `503` | `AI_NOT_CONFIGURED` | Clear fallback alert + `Continue manually` focus shortcut |
-| Daily AI budget cap reached (`$5.00/day` UTC) | `503` | `AI_BUDGET_EXHAUSTED` | Clear budget-cap alert + `Continue manually` fallback |
+| Daily AI budget cap reached (`AI_DAILY_BUDGET_USD`, default `$5.00/day` UTC) | `503` | `AI_BUDGET_EXHAUSTED` | Clear budget-cap alert + `Continue manually` fallback |
+| Persistent budget RPC unavailable or unconfigured in production | `503` | `AI_BUDGET_UNAVAILABLE` | Fail-closed notice + `Continue manually` fallback |
 | Inbound per-IP rate limit (`>15 req/min`) or Gemini `429` | `429` | `AI_RATE_LIMITED` | `Retry-After` header + retry/fallback guidance + manual form |
 | Malformed JSON or invalid schema from AI | `502` | `MALFORMED_AI_RESPONSE` / `INVALID_AI_SCHEMA` | Extraction rejected cleanly + manual form remains usable |
 | Upstream API timeout or failure | `502` | `AI_PROVIDER_ERROR` | Sanitized error message (never leaks API key) + manual form |

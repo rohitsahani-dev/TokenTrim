@@ -60,6 +60,14 @@ export const workloadRecordSchema = workloadInputSchema.extend({
   color: z.string().min(1),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
+  source: z
+    .enum(['manual_workload', 'ai_extracted_workload', 'provider_linked'])
+    .optional(),
+  reconciliationMode: z
+    .enum(['active_standalone', 'shadow_linked', 'manual_override'])
+    .optional(),
+  linkedConnectionId: z.string().nullable().optional(),
+  linkedScopeKey: z.string().nullable().optional(),
 })
 
 export const storedWorkloadsSchema = z.array(workloadRecordSchema)

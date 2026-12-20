@@ -7,13 +7,22 @@ import {
   FileBarChart2,
   Layers,
   Plus,
+  Share2,
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
+import {
+  buildPublicReportPayloadFromPortfolio,
+  type StorageMode,
+} from '../../lib/leadAndReportSchemas'
+import { createShareablePublicReport } from '../../lib/publicApi'
 import type { PortfolioCostSummary } from '../../types/costEngine'
 import type { PageId } from '../../types/navigation'
 import type { Workload } from '../../types/workload'
 import type { ReportRecord } from './reportsHelpers'
+import { ParticleBarChart } from '../ParticleBarChart'
+import { PARTICLE_SERIES_COLORS } from '../particleChartLayout'
+import { usePrefersReducedMotion } from '../usePrefersReducedMotion'
 import { formatUsd, sumLeverSavings, summarizePortfolioDisplay } from './sharedHelpers'
 import { KpiCard } from './sharedMetrics'
 
@@ -24,6 +33,7 @@ interface ReportsViewProps {
   onSaveSnapshot: (snapshot: ReportRecord) => void
   onDeleteSnapshot: (id: string) => void
   onOpenAuditReport: (report: ReportRecord) => void
+  onOpenPublicReport: (reportId: string) => void
   onNavigate: (page: PageId) => void
 }
 
@@ -34,10 +44,21 @@ export function ReportsView({
   onSaveSnapshot,
   onDeleteSnapshot,
   onOpenAuditReport,
+  onOpenPublicReport,
   onNavigate,
 }: ReportsViewProps) {
   const [selectedReportId, setSelectedReportId] = useState<string>('LOCAL-WORKSPACE-LIVE')
+  const [costBarStyle, setCostBarStyle] = useState<'particle' | 'standard'>('particle')
+  const prefersReducedMotion = usePrefersReducedMotion()
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [creatingShareLink, setCreatingShareLink] = useState(false)
+  const [shareError, setShareError] = useState<string | null>(null)
+  const [sharedReportInfo, setSharedReportInfo] = useState<{
+    sourceReportId: string
+    publicReportId: string
+    sharePath: string
+    storageMode: Exclude<StorageMode, 'unconfigured_production'>
+  } | null>(null)
 
   const summary = useMemo(() => summarizePortfolioDisplay(portfolio), [portfolio])
 
@@ -161,6 +182,53 @@ export function ReportsView({
     }
   }
 
+  const handleCreateShareLink = async (report: ReportRecord) => {
+    setShareError(null)
+    setCreatingShareLink(true)
+    const payload = buildPublicReportPayloadFromPortfolio(
+      report.portfolioSnapshot ?? portfolio,
+      report.name,
+    )
+    const res = await createShareablePublicReport(payload)
+    setCreatingShareLink(false)
+
+    if (!res.ok) {
+      setShareError(res.error)
+      return
+    }
+
+    setSharedReportInfo({
+      sourceReportId: report.id,
+      publicReportId: res.reportId,
+      sharePath: res.sharePath,
+      storageMode: res.storageMode,
+    })
+  }
+
+  const activeShareUrl =
+    sharedReportInfo && sharedReportInfo.sourceReportId === featuredReport.id
+      ? typeof window !== 'undefined'
+        ? `${window.location.origin}${sharedReportInfo.sharePath}`
+        : sharedReportInfo.sharePath
+      : null
+
+  const handleCopyShareUrl = async () => {
+    if (!activeShareUrl) return
+    try {
+      await navigator.clipboard.writeText(activeShareUrl)
+      setCopiedKey(`share-${featuredReport.id}`)
+      window.setTimeout(
+        () =>
+          setCopiedKey((prev) =>
+            prev === `share-${featuredReport.id}` ? null : prev,
+          ),
+        1500,
+      )
+    } catch {
+      setCopiedKey(null)
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
@@ -245,13 +313,49 @@ export function ReportsView({
 
         <div className="mt-5 grid gap-5 lg:grid-cols-[1.35fr_1fr]">
           {/* Horizontal Bar Spend Comparison matching Reference 1 */}
-          <div className="rounded-xl border border-white/[0.07] bg-[#0d1016] p-5">
-            <h3 className="font-display text-sm font-semibold text-[#f3f5f8]">
-              Current vs. Optimized Monthly Cost
-            </h3>
-            <p className="mt-0.5 text-xs text-[#9ca3af]">
-              Verified monthly run-rate across resolved catalog workloads
-            </p>
+          <div className="min-w-0 rounded-xl border border-white/[0.07] bg-[#0d1016] p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-[#f3f5f8]">
+                  Current vs. Optimized Monthly Cost
+                </h3>
+                <p className="mt-0.5 text-xs text-[#9ca3af]">
+                  Verified monthly run-rate across resolved catalog workloads
+                </p>
+              </div>
+              {featuredReport.currentSpendUsd !== null && (
+                <div
+                  role="group"
+                  aria-label="Report cost bar renderer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0d12] p-1"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={costBarStyle === 'particle'}
+                    onClick={() => setCostBarStyle('particle')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      costBarStyle === 'particle'
+                        ? 'bg-[#171b24] text-[#b7f357]'
+                        : 'text-[#6b7280] hover:text-[#d1d5db]'
+                    }`}
+                  >
+                    Particle
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={costBarStyle === 'standard'}
+                    onClick={() => setCostBarStyle('standard')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      costBarStyle === 'standard'
+                        ? 'bg-[#171b24] text-[#f3f5f8]'
+                        : 'text-[#6b7280] hover:text-[#d1d5db]'
+                    }`}
+                  >
+                    Standard
+                  </button>
+                </div>
+              )}
+            </div>
 
             {featuredReport.currentSpendUsd === null ? (
               <div className="mt-6 rounded-lg border border-dashed border-white/[0.1] px-4 py-8 text-center">
@@ -264,40 +368,114 @@ export function ReportsView({
                 </p>
               </div>
             ) : (
-              <div className="mt-6 space-y-5">
-                <div className="grid grid-cols-[110px_1fr_auto] items-center gap-3">
-                  <span className="text-xs text-[#9ca3af]">Current Spend</span>
-                  <div className="h-7 overflow-hidden rounded bg-white/[0.04]">
-                    <div
-                      className="h-full rounded bg-[#8b7cf6]"
-                      style={{ width: `${currentBarWidthPct}%` }}
+              <div className="mt-4 space-y-4">
+                {costBarStyle === 'particle' ? (
+                  <div className="space-y-2">
+                    <ParticleBarChart
+                      data={[
+                        {
+                          name: 'Current',
+                          fullName: 'Current Monthly Spend',
+                          values: { currentUsd: featuredReport.currentSpendUsd },
+                        },
+                        {
+                          name: 'Optimized',
+                          fullName: 'Optimized Monthly Spend',
+                          values: {
+                            optimizedUsd:
+                              featuredReport.optimizedSpendUsd ??
+                              featuredReport.currentSpendUsd,
+                          },
+                        },
+                      ]}
+                      series={[
+                        {
+                          key: 'currentUsd',
+                          label: 'Current Spend',
+                          ...PARTICLE_SERIES_COLORS.violet,
+                        },
+                        {
+                          key: 'optimizedUsd',
+                          label: 'Optimized Spend',
+                          ...PARTICLE_SERIES_COLORS.lime,
+                        },
+                      ]}
+                      variant="horizontal"
+                      heightPx={108}
+                      showReadout={false}
+                      showSelectorCards={false}
+                      ariaLabel={`Horizontal particle bars comparing Current Spend ${formatUsd(featuredReport.currentSpendUsd, 2)} per month against Optimized Spend ${featuredReport.optimizedSpendUsd !== null ? formatUsd(featuredReport.optimizedSpendUsd, 2) : 'unconfigured'} per month`}
+                      caption="Current versus optimized monthly cost comparison particle bars."
+                      formatValue={(v) => formatUsd(v, 2)}
+                      valueSuffix="/mo"
                     />
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#9ca3af]">
+                      <span>
+                        Current:{' '}
+                        <strong className="text-[#f3f5f8]">
+                          {formatUsd(featuredReport.currentSpendUsd, 2)} / mo
+                        </strong>
+                      </span>
+                      <span>
+                        Optimized:{' '}
+                        <strong className="text-[#b7f357]">
+                          {featuredReport.optimizedSpendUsd !== null
+                            ? `${formatUsd(featuredReport.optimizedSpendUsd, 2)} / mo`
+                            : 'Configure Simulator'}
+                        </strong>
+                      </span>
+                    </div>
                   </div>
-                  <span className="font-mono text-xs font-semibold text-[#f3f5f8] tabular-nums">
-                    {formatUsd(featuredReport.currentSpendUsd, 2)} / mo
-                  </span>
-                </div>
+                ) : (
+                  <div
+                    key={`reports-standard-${featuredReport.id}-${costBarStyle}`}
+                    className="mt-2 space-y-5"
+                  >
+                    <div className="group grid grid-cols-[110px_1fr_auto] items-center gap-3">
+                      <span className="text-xs text-[#9ca3af]">Current Spend</span>
+                      <div className="h-7 overflow-hidden rounded bg-white/[0.04]">
+                        <div
+                          data-testid="reports-standard-bar-current"
+                          className={`h-full rounded bg-[#8b7cf6] transition-[width,filter] duration-700 ease-out group-hover:brightness-110 ${
+                            prefersReducedMotion ? '' : 'tt-bar-grow-x'
+                          }`}
+                          style={{
+                            width: `${currentBarWidthPct}%`,
+                            animationDelay: prefersReducedMotion ? undefined : '0ms',
+                          }}
+                        />
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-[#f3f5f8] tabular-nums">
+                        {formatUsd(featuredReport.currentSpendUsd, 2)} / mo
+                      </span>
+                    </div>
 
-                <div className="grid grid-cols-[110px_1fr_auto] items-center gap-3">
-                  <span className="text-xs text-[#9ca3af]">Optimized Spend</span>
-                  <div className="h-7 overflow-hidden rounded bg-white/[0.04]">
-                    <div
-                      className="h-full rounded bg-[#b7f357]"
-                      style={{
-                        width: `${
-                          featuredReport.optimizedSpendUsd !== null
-                            ? optimizedBarWidthPct
-                            : currentBarWidthPct
-                        }%`,
-                      }}
-                    />
+                    <div className="group grid grid-cols-[110px_1fr_auto] items-center gap-3">
+                      <span className="text-xs text-[#9ca3af]">Optimized Spend</span>
+                      <div className="h-7 overflow-hidden rounded bg-white/[0.04]">
+                        <div
+                          data-testid="reports-standard-bar-optimized"
+                          className={`h-full rounded bg-[#b7f357] transition-[width,filter] duration-700 ease-out group-hover:brightness-110 ${
+                            prefersReducedMotion ? '' : 'tt-bar-grow-x'
+                          }`}
+                          style={{
+                            width: `${
+                              featuredReport.optimizedSpendUsd !== null
+                                ? optimizedBarWidthPct
+                                : currentBarWidthPct
+                            }%`,
+                            animationDelay: prefersReducedMotion ? undefined : '120ms',
+                          }}
+                        />
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-[#b7f357] tabular-nums">
+                        {featuredReport.optimizedSpendUsd !== null
+                          ? `${formatUsd(featuredReport.optimizedSpendUsd, 2)} / mo`
+                          : 'Configure Simulator'}
+                      </span>
+                    </div>
                   </div>
-                  <span className="font-mono text-xs font-semibold text-[#b7f357] tabular-nums">
-                    {featuredReport.optimizedSpendUsd !== null
-                      ? `${formatUsd(featuredReport.optimizedSpendUsd, 2)} / mo`
-                      : 'Configure Simulator'}
-                  </span>
-                </div>
+                )}
 
                 <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 text-xs">
                   <span className="text-[#9ca3af]">Verified Monthly Savings</span>
@@ -316,7 +494,7 @@ export function ReportsView({
           </div>
 
           {/* Right Summary + Copy Box matching Reference 1 */}
-          <div className="flex flex-col justify-between space-y-4">
+          <div className="flex min-w-0 flex-col justify-between space-y-4">
             <div>
               <p className="text-xs font-medium text-[#9ca3af]">Top Deterministic Lever</p>
               <p className="mt-1 text-sm font-medium text-[#f3f5f8]">
@@ -330,32 +508,92 @@ export function ReportsView({
             </div>
 
             <div className="rounded-lg border border-white/[0.08] bg-[#0b0d12] p-3.5">
-              <p className="text-xs font-medium text-[#f3f5f8]">Shareable Local Summary</p>
-              <p className="mt-0.5 text-[11px] text-[#6b7280]">
-                Local-only workspace — copies formatted metrics without private credentials.
-              </p>
-              <div className="mt-3 flex items-center gap-2">
-                <code className="flex-1 truncate rounded border border-white/[0.08] bg-[#12151c] px-2.5 py-1.5 font-mono text-xs text-[#9ca3af]">
-                  tokentrim://report/{featuredReport.id.toLowerCase()}
-                </code>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-medium text-[#f3f5f8]">Public Shareable Link</p>
+                  <p className="mt-0.5 text-[11px] text-[#6b7280]">
+                    Sanitized cost metrics only — never includes emails or lead details.
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => handleCopySummary(featuredReport)}
-                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#171b24] px-3 py-1.5 text-xs font-medium text-[#f3f5f8] hover:border-white/[0.2] whitespace-nowrap shrink-0"
+                  disabled={creatingShareLink}
+                  onClick={() => handleCreateShareLink(featuredReport)}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[#b7f357] px-3 py-1.5 text-xs font-semibold text-[#0b0e11] hover:bg-[#c6f874] disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  {copiedKey === featuredReport.id ? (
-                    <>
-                      <Check size={12} className="text-[#b7f357]" aria-hidden="true" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy size={12} aria-hidden="true" />
-                      <span>Copy summary</span>
-                    </>
-                  )}
+                  <Share2 size={12} aria-hidden="true" />
+                  <span>{creatingShareLink ? 'Publishing…' : 'Create public link'}</span>
                 </button>
               </div>
+
+              {shareError && (
+                <p role="alert" className="mt-2.5 text-xs text-rose-300">
+                  {shareError}
+                </p>
+              )}
+
+              {activeShareUrl && sharedReportInfo ? (
+                <div className="mt-3 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 truncate rounded border border-white/[0.08] bg-[#12151c] px-2.5 py-1.5 font-mono text-xs text-[#b7f357]">
+                      {activeShareUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={handleCopyShareUrl}
+                      className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#171b24] px-3 py-1.5 text-xs font-medium text-[#f3f5f8] hover:border-white/[0.2] whitespace-nowrap shrink-0"
+                    >
+                      {copiedKey === `share-${featuredReport.id}` ? (
+                        <>
+                          <Check size={12} className="text-[#b7f357]" aria-hidden="true" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={12} aria-hidden="true" />
+                          <span>Copy URL</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenPublicReport(sharedReportInfo.publicReportId)}
+                      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-white/[0.1] bg-[#171b24] px-3 py-1.5 text-xs font-medium text-[#e5e7eb] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink size={12} aria-hidden="true" />
+                      <span>Open</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#9ca3af]">
+                    {sharedReportInfo.storageMode === 'supabase'
+                      ? 'Persisted to Supabase PostgreSQL — works across browsers and refreshes.'
+                      : 'Stored in non-persistent development memory — persists in this server process only.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-3 flex items-center gap-2">
+                  <code className="flex-1 truncate rounded border border-white/[0.08] bg-[#12151c] px-2.5 py-1.5 font-mono text-xs text-[#9ca3af]">
+                    Local summary ({featuredReport.id.toLowerCase()})
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopySummary(featuredReport)}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#171b24] px-3 py-1.5 text-xs font-medium text-[#f3f5f8] hover:border-white/[0.2] whitespace-nowrap shrink-0"
+                  >
+                    {copiedKey === featuredReport.id ? (
+                      <>
+                        <Check size={12} className="text-[#b7f357]" aria-hidden="true" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy size={12} aria-hidden="true" />
+                        <span>Copy summary</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-2">

@@ -206,6 +206,17 @@ export function WorkloadsTable({
                               </span>
                             </>
                           )}
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#6b7280]">
+                            {workload.source === 'ai_extracted_workload'
+                              ? 'AI intake'
+                              : workload.source === 'provider_linked'
+                                ? 'Provider API'
+                                : 'Manual'}
+                            {workload.reconciliationMode === 'shadow_linked'
+                              ? ' (shadow)'
+                              : ''}
+                          </span>
                         </div>
                       </td>
 

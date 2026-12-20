@@ -62,11 +62,12 @@ export const DEFAULT_SEED_WORKLOADS: Workload[] = [
 ]
 
 function getDefaultStorage(): StorageLike | null {
-  if (typeof window === 'undefined') {
+  const maybeWindow = (globalThis as { window?: { localStorage?: StorageLike } }).window
+  if (!maybeWindow) {
     return null
   }
   try {
-    return window.localStorage
+    return maybeWindow.localStorage ?? null
   } catch {
     return null
   }

@@ -264,6 +264,7 @@ export interface WorkloadIntakeApiError {
     | 'INVALID_INPUT'
     | 'AI_NOT_CONFIGURED'
     | 'AI_BUDGET_EXHAUSTED'
+    | 'AI_BUDGET_UNAVAILABLE'
     | 'MALFORMED_AI_RESPONSE'
     | 'INVALID_AI_SCHEMA'
     | 'AI_RATE_LIMITED'

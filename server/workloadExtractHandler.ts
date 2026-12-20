@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import type { RequestHandler } from 'express'
 import {
   EXTRACTION_MODEL_ID,
@@ -14,6 +15,10 @@ import {
   EXTRACTION_MAX_OUTPUT_TOKENS,
   type GeminiExtractionUsage,
 } from './abuseProtection.ts'
+import {
+  resolveDailyBudgetUsdFromEnv,
+  tryReservePersistentAiBudget,
+} from './persistentGuards.ts'
 
 export interface GeminiRawExtractionResponse {
   text: string
@@ -30,6 +35,9 @@ export interface WorkloadExtractHandlerOptions {
   extractRawText?: GeminiRawTextExtractor
   timeoutMs?: number
   budgetGuard?: DailyBudgetGuard
+  supabaseClient?: SupabaseClient | null
+  dailyBudgetUsd?: number
+  isProduction?: boolean
 }
 
 const DEFAULT_TIMEOUT_MS = 25_000
@@ -136,13 +144,22 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
+interface ActiveBudgetReservation {
+  settle: (usage?: GeminiExtractionUsage) => Promise<number>
+  release: () => Promise<void>
+}
+
 export function createWorkloadExtractHandler(
   options: WorkloadExtractHandlerOptions = {},
 ): RequestHandler {
   const getApiKey = options.getApiKey ?? (() => process.env.GEMINI_API_KEY)
   const extractRawText = options.extractRawText ?? callGeminiWorkloadExtractor
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const budgetGuard = options.budgetGuard ?? new DailyBudgetGuard()
+  const dailyBudgetUsd = options.dailyBudgetUsd ?? resolveDailyBudgetUsdFromEnv()
+  const supabaseClient = options.supabaseClient ?? null
+  const isProduction = options.isProduction ?? process.env.NODE_ENV === 'production'
+  const devMemoryBudgetGuard =
+    options.budgetGuard ?? new DailyBudgetGuard({ dailyBudgetUsd })
 
   return async (req, res) => {
     const requestValidation = workloadIntakeRequestSchema.safeParse(req.body)
@@ -170,16 +187,78 @@ export function createWorkloadExtractHandler(
       return
     }
 
-    const reservation = budgetGuard.tryReserve()
-    if (!reservation) {
-      const snapshot = budgetGuard.getSnapshot()
-      const errorBody: WorkloadIntakeApiError = {
-        ok: false,
-        code: 'AI_BUDGET_EXHAUSTED',
-        error: `Daily AI extraction budget cap ($${snapshot.dailyBudgetUsd.toFixed(2)} UTC) reached for ${snapshot.dayKey}. Continue with manual workload entry.`,
+    let reservation: ActiveBudgetReservation
+    if (options.budgetGuard) {
+      const mem = options.budgetGuard.tryReserve()
+      if (!mem) {
+        const snapshot = options.budgetGuard.getSnapshot()
+        const errorBody: WorkloadIntakeApiError = {
+          ok: false,
+          code: 'AI_BUDGET_EXHAUSTED',
+          error: `Daily AI extraction budget cap ($${snapshot.dailyBudgetUsd.toFixed(2)} UTC) reached for ${snapshot.dayKey}. Continue with manual workload entry.`,
+        }
+        res.status(503).json(errorBody)
+        return
       }
-      res.status(503).json(errorBody)
+      reservation = {
+        settle: async (usage) => mem.settle(usage),
+        release: async () => {
+          mem.release()
+        },
+      }
+    } else if (supabaseClient) {
+      const persistent = await tryReservePersistentAiBudget({
+        client: supabaseClient,
+        dailyBudgetUsd,
+      })
+      if (persistent.status === 'unavailable') {
+        res.status(503).json({
+          ok: false,
+          code: 'AI_BUDGET_UNAVAILABLE',
+          error: `${persistent.reason} Continue with manual workload entry.`,
+        })
+        return
+      }
+      if (persistent.status === 'exhausted') {
+        const errorBody: WorkloadIntakeApiError = {
+          ok: false,
+          code: 'AI_BUDGET_EXHAUSTED',
+          error: `Daily AI extraction budget cap ($${persistent.dailyBudgetUsd.toFixed(2)} UTC) reached for ${persistent.dayKey}. Continue with manual workload entry.`,
+        }
+        res.status(503).json(errorBody)
+        return
+      }
+      reservation = {
+        settle: (usage) => persistent.reservation.settleAsync(usage),
+        release: () => persistent.reservation.releaseAsync(),
+      }
+    } else if (isProduction) {
+      // Never silently fall back to an in-memory budget guard in production
+      res.status(503).json({
+        ok: false,
+        code: 'AI_BUDGET_UNAVAILABLE',
+        error:
+          'Persistent AI daily budget guard is required in production (configure SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and migration 002). Continue with manual workload entry.',
+      })
       return
+    } else {
+      const mem = devMemoryBudgetGuard.tryReserve()
+      if (!mem) {
+        const snapshot = devMemoryBudgetGuard.getSnapshot()
+        const errorBody: WorkloadIntakeApiError = {
+          ok: false,
+          code: 'AI_BUDGET_EXHAUSTED',
+          error: `Daily AI extraction budget cap ($${snapshot.dailyBudgetUsd.toFixed(2)} UTC) reached for ${snapshot.dayKey}. Continue with manual workload entry.`,
+        }
+        res.status(503).json(errorBody)
+        return
+      }
+      reservation = {
+        settle: async (usage) => mem.settle(usage),
+        release: async () => {
+          mem.release()
+        },
+      }
     }
 
     let rawResult: string | GeminiRawExtractionResponse
@@ -189,7 +268,7 @@ export function createWorkloadExtractHandler(
         timeoutMs,
       )
     } catch (error) {
-      reservation.release()
+      await reservation.release()
       const classified = classifyProviderFailure(error)
       res.status(classified.status).json(classified.body)
       return
@@ -197,7 +276,7 @@ export function createWorkloadExtractHandler(
 
     const rawText = typeof rawResult === 'string' ? rawResult : rawResult.text
     const usage = typeof rawResult === 'string' ? undefined : rawResult.usage
-    reservation.settle(usage)
+    await reservation.settle(usage)
 
     const parsed = parseAndValidateAiExtractionPayload(rawText)
     if (!parsed.ok) {

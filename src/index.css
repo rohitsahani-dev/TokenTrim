@@ -60,9 +60,29 @@ pre {
   text-wrap: balance;
 }
 
+@keyframes ttBarGrowX {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+.tt-bar-grow-x {
+  transform-origin: left center;
+  animation: ttBarGrowX 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
+  }
+
+  .tt-bar-grow-x {
+    animation: none !important;
   }
 
   *,

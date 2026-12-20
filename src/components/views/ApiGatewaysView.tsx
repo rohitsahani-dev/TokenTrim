@@ -8,23 +8,40 @@ import { KpiCard, ProviderBadge } from './sharedMetrics'
 interface ApiGatewaysViewProps {
   workloads: Workload[]
   onInspectProvider: (provider: CatalogProviderId) => void
+  onOpenConnections?: () => void
 }
 
-export function ApiGatewaysView({ workloads, onInspectProvider }: ApiGatewaysViewProps) {
+export function ApiGatewaysView({
+  workloads,
+  onInspectProvider,
+  onOpenConnections,
+}: ApiGatewaysViewProps) {
   const completeProviders = PROVIDER_COVERAGE_SUMMARIES.filter(
     (p) => p.coverageStatus === 'complete_3_tiers',
   ).length
 
   return (
     <div className="space-y-6">
-      <section>
-        <h1 className="font-display text-2xl font-bold tracking-tight text-[#f3f5f8] text-balance sm:text-3xl">
-          Provider Gateways &amp; Coverage
-        </h1>
-        <p className="mt-1.5 max-w-2xl text-sm leading-6 text-[#9ca3af]">
-          Verified pricing coverage, tier availability, and documented exclusions across
-          cataloged LLM providers. No remote proxy keys required for local modeling.
-        </p>
+      <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[#f3f5f8] text-balance sm:text-3xl">
+            Provider Gateways &amp; Coverage
+          </h1>
+          <p className="mt-1.5 max-w-2xl text-sm leading-6 text-[#9ca3af]">
+            Verified pricing coverage, tier availability, and documented exclusions across
+            cataloged LLM providers. Connect read-only usage APIs for actual spend tracking.
+          </p>
+        </div>
+        {onOpenConnections && (
+          <button
+            type="button"
+            onClick={onOpenConnections}
+            className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-[#b7f357] px-4 py-2 text-xs font-semibold text-[#0b0e11] transition-colors hover:bg-[#c6f874] whitespace-nowrap shrink-0"
+          >
+            <span>Open Provider Connections</span>
+            <ArrowRight size={14} aria-hidden="true" />
+          </button>
+        )}
       </section>
 
       <section className="grid gap-4 sm:grid-cols-3">

@@ -48,6 +48,10 @@ export interface Workload extends WorkloadInput {
   color: string
   createdAt: string
   updatedAt: string
+  source?: 'manual_workload' | 'ai_extracted_workload' | 'provider_linked'
+  reconciliationMode?: 'active_standalone' | 'shadow_linked' | 'manual_override'
+  linkedConnectionId?: string | null
+  linkedScopeKey?: string | null
 }
 
 export const PROVIDER_META: Record<
